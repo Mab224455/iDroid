@@ -329,9 +329,9 @@ int main(int argc, char** argv) {
   if (identity::ios() && !scratch) {
     // MobileGestalt caches its answers, main-screen-width, -height and -scale among them, and
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
-    // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
-    // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
-    // dropped when the display, whether it has a Dynamic Island (--dynamic-island, the
+    // changes. iDroid's does (--phone-display / --pad-display): SpringBoard would lay the home
+    // screen out for the cached screen (icons of a smaller layout on a larger screen). The
+    // cache is dropped when the display, whether it has a Dynamic Island (--dynamic-island, the
     // device tree's shape of it), or the overridden --device-model differs from the last
     // boot's, recorded beside the root. The display is the one IOKit describes: --panel's
     // where it is given.

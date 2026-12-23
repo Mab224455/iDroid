@@ -106,11 +106,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
     private final SharedPreferences phoneDisplayPrefs;
+    private final String pixelPerfectKey;
     private volatile boolean pixelPerfect;
     private volatile boolean aboveNavigationBar;
     private boolean nativeSizeLayout;  // guarded by lock, with screen
     private final SharedPreferences.OnSharedPreferenceChangeListener phoneDisplayChanged = (prefs, key) -> {
-        if (key == null || PhoneDisplay.PIXEL_PERFECT.equals(key)) refreshPixelPerfect(prefs);
+        if (key == null || pixelPerfectKey.equals(key)) refreshPixelPerfect(prefs);
     };
     /**
      * On iPad and HomeView, two fingers magnify and pan the Android view.
@@ -385,7 +386,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         menuBar = mac ? new MacMenuBar(device.home(context), slop, this::sendDirect) : null;
         touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
         phoneDisplayPrefs = device == Device.PHONE
-                ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
+                ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                : device == Device.PAD
+                        ? context.getSharedPreferences(PadDisplay.PREFS, Context.MODE_PRIVATE) : null;
+        pixelPerfectKey = device == Device.PAD ? PadDisplay.PIXEL_PERFECT : PhoneDisplay.PIXEL_PERFECT;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
         padZoomPrefs = device == Device.PAD ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
         if (mac) {
@@ -393,6 +397,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
+        } else if (device == Device.PAD) {
+            PadDisplay pad = Device.padDisplay(context);
+            defaultAspect = (float) pad.width / pad.height;
         } else {
             defaultAspect = device.aspect;
         }
@@ -819,7 +826,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void refreshPixelPerfect(SharedPreferences prefs) {
-        boolean enabled = prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
+        boolean enabled = prefs.getBoolean(pixelPerfectKey, false);
         if (enabled == pixelPerfect) return;
         cancelTouches();
         pixelPerfect = enabled;

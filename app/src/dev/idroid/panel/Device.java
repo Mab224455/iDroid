@@ -226,6 +226,12 @@ enum Device {
         }
     }
 
+    /** Configured iPad display resolution (native iPad mini 6 by default). */
+    static PadDisplay padDisplay(Context c) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PadDisplay.PREFS, Context.MODE_PRIVATE);
+        return new PadDisplay(prefs.getInt(PadDisplay.WIDTH, 0), prefs.getInt(PadDisplay.HEIGHT, 0));
+    }
+
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);

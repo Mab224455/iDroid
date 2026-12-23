@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="pad_display">Display</string>
+    <string name="pad_resolution">Display resolution</string>
+    <string name="pad_resolution_native">%1$d × %2$d · Native (%3$d × %4$d pt @2×)</string>
+    <string name="pad_resolution_preset">%1$d × %2$d · %3$d%% pixels (%4$d × %5$d pt @2×)</string>
+    <string name="pad_resolution_custom">%1$d × %2$d · Custom (%3$d × %4$d pt @2×)</string>
+    <string name="pad_resolution_custom_item">Custom resolution…</string>
+    <string name="pad_resolution_tablet_fit">%1$d × %2$d · Match tablet aspect (%3$d%% pixels)</string>
+    <string name="pad_resolution_custom_title">Custom iPad resolution</string>
+    <string name="pad_resolution_custom_hint">Portrait width and height in pixels (320–4096, rounded to even numbers). Changing the aspect ratio can reduce black bars on wide tablets, though some apps may lay out differently. Applies at the next iPad boot.</string>
+    <string name="pad_resolution_next_boot">Saved. Restart iPadOS (or force stop iDroid) to apply. Default is 1488 × 2266.</string>
+    <string name="pad_resolution_help">Sets the resolution iPadOS renders at while keeping @2× scaling. Lowering it significantly reduces GPU and memory load on high-resolution tablets. Changes take effect at the next iPad boot.</string>
+</resources>

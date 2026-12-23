@@ -920,7 +920,7 @@ public final class SettingsActivity extends Activity {
                     d.system + " " + d.version, "device system 系统 设备 切换 " + d.name + " " + d.system,
                     Page.DEVICE, R.drawable.ic_ui_home_device, grey));
         }
-        if (phone && current.installed(this)) {
+        if (ios && current.installed(this)) {
             indexSetting(R.string.safe_start,
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
@@ -931,7 +931,7 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_download_connections,
                 "download connection firmware parallel 下载 连接数 固件 并行", Page.DEVICE,
                 R.drawable.ic_ui_home_device, grey);
-        boolean sileoVisible = phone;
+        boolean sileoVisible = ios;
         if (sileoVisible) {
             indexSetting(R.string.settings_sileo,
                     "sileo jailbreak procursus dpkg apt rootless 越狱 插件 包管理", Page.DEVICE,
@@ -1091,6 +1091,17 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
+        }
+        if (current == Device.PAD) {
+            indexSetting(R.string.pad_display,
+                    "ipad tablet screen display resolution size scale pixel perfect 分辨率 显示 缩放",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.pad_resolution,
+                    "ipad resolution size width height 1488 1280 1152 1024 896 custom gpu 分辨率",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.phone_pixel_perfect,
+                    "pixel perfect alignment 1:1 像素 精确 对齐",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
         }
         if (current == Device.MAC) {
             indexSetting(R.string.settings_mac_orientation,
@@ -1452,8 +1463,8 @@ public final class SettingsActivity extends Activity {
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if ((current == Device.PHONE && current.installed(this)) || current == Device.WATCH) g = group(null);
-        if (current == Device.PHONE && current.installed(this))
+        if ((current.ios() && current.installed(this)) || current == Device.WATCH) g = group(null);
+        if (current.ios() && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
@@ -1475,7 +1486,7 @@ public final class SettingsActivity extends Activity {
                 FirmwareConnectionChooser.label(this, FirmwareConnectionChooser.get(this)),
                 R.string.settings_download_connections_help,
                 v -> FirmwareConnectionChooser.show(this, ui, this::render));
-        if (Device.current(this) == Device.PHONE) {
+        if (Device.current(this).ios()) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String key = SileoBootstrap.ENABLED + Device.current(this).model;
             java.io.File home = Kernel.home(this);
@@ -1646,6 +1657,19 @@ public final class SettingsActivity extends Activity {
                     panelPrefs.getBoolean(LockScreen.LOCK_PREF, false),
                     (button, checked) -> panelPrefs.edit()
                             .putBoolean(LockScreen.LOCK_PREF, checked).apply());
+        }
+        if (current == Device.PAD) {
+            android.content.SharedPreferences padPrefs = getSharedPreferences(PadDisplay.PREFS, MODE_PRIVATE);
+            PadDisplay pad = Device.padDisplay(this);
+            LinearLayout screen = group(getString(R.string.pad_display));
+            ui.row(screen, getString(R.string.pad_resolution), padResolutionLabel(pad),
+                    R.string.pad_resolution_help, v -> choosePadResolution(padPrefs, pad));
+            ui.footer(screen, hint != null ? hint
+                    : current.words(getString(R.string.display_next_boot)));
+            ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
+                    current.words(getString(R.string.phone_pixel_perfect_detail)).toString(),
+                    padPrefs.getBoolean(PadDisplay.PIXEL_PERFECT, false),
+                    (button, checked) -> padPrefs.edit().putBoolean(PadDisplay.PIXEL_PERFECT, checked).apply());
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
@@ -2216,6 +2240,116 @@ public final class SettingsActivity extends Activity {
                     item.setTextColor((Integer) animator.getAnimatedValue()));
             color.start();
         }
+    }
+
+    private String padResolutionLabel(PadDisplay d) {
+        if (d.isNative()) {
+            return getString(R.string.pad_resolution_native, d.width, d.height, d.pointWidth(), d.pointHeight());
+        }
+        if (d.isCustom()) {
+            return getString(R.string.pad_resolution_custom, d.width, d.height, d.pointWidth(), d.pointHeight());
+        }
+        return getString(R.string.pad_resolution_preset, d.width, d.height, d.pixelPercent(),
+                d.pointWidth(), d.pointHeight());
+    }
+
+    private void choosePadResolution(android.content.SharedPreferences prefs, PadDisplay current) {
+        int[] dm = Device.macLocalDisplayMetrics(this);
+        PadDisplay tabletFit = PadDisplay.fitAspect(dm[0], dm[1], 1024);
+        boolean showFit = tabletFit != null && !tabletFit.isNative() && tabletFit.presetIndex() < 0;
+        java.util.List<PadDisplay> choices = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        int checked = -1;
+        for (int[] p : PadDisplay.PRESETS) {
+            PadDisplay d = new PadDisplay(p[0], p[1]);
+            if (d.width == current.width && d.height == current.height) checked = choices.size();
+            choices.add(d);
+            labels.add(padResolutionLabel(d));
+        }
+        if (showFit) {
+            if (tabletFit.width == current.width && tabletFit.height == current.height)
+                checked = choices.size();
+            choices.add(tabletFit);
+            labels.add(getString(R.string.pad_resolution_tablet_fit,
+                    tabletFit.width, tabletFit.height, tabletFit.pixelPercent()));
+        }
+        if (checked < 0) checked = choices.size();
+        labels.add(current.isCustom()
+                ? padResolutionLabel(current) + " — " + getString(R.string.pad_resolution_custom_item)
+                : getString(R.string.pad_resolution_custom_item));
+        ui.choose(getString(R.string.pad_resolution), labels.toArray(new String[0]), checked, which -> {
+            if (which == choices.size()) {
+                promptPadCustomResolution(prefs, current, tabletFit);
+                return;
+            }
+            PadDisplay picked = choices.get(which);
+            if (picked.isNative()) {
+                prefs.edit().remove(PadDisplay.WIDTH).remove(PadDisplay.HEIGHT).apply();
+            } else {
+                prefs.edit().putInt(PadDisplay.WIDTH, picked.width)
+                        .putInt(PadDisplay.HEIGHT, picked.height).apply();
+            }
+            hint = getString(R.string.pad_resolution_next_boot);
+            render();
+        });
+    }
+
+    private void promptPadCustomResolution(android.content.SharedPreferences prefs, PadDisplay current,
+                                           PadDisplay tabletFit) {
+        PadDisplay seed = current.isCustom() ? current : (tabletFit != null ? tabletFit : current);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(24), dp(8), dp(24), dp(4));
+
+        TextView note = new TextView(this);
+        note.setText(R.string.pad_resolution_custom_hint);
+        note.setTextColor(GREY);
+        note.setTextSize(13);
+        form.addView(note);
+
+        int fieldPad = dp(14);
+        EditText widthInput = new EditText(this);
+        widthInput.setHint(R.string.mac_desktop_custom_width);
+        widthInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        widthInput.setTextColor(WHITE);
+        widthInput.setHintTextColor(GREY);
+        widthInput.setText(String.valueOf(seed.width));
+        widthInput.setBackgroundResource(R.drawable.dialog_input_bg);
+        widthInput.setPadding(fieldPad, dp(12), fieldPad, dp(12));
+        form.addView(widthInput, ui.wrap(dp(12)));
+
+        EditText heightInput = new EditText(this);
+        heightInput.setHint(R.string.mac_desktop_custom_height);
+        heightInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        heightInput.setTextColor(WHITE);
+        heightInput.setHintTextColor(GREY);
+        heightInput.setText(String.valueOf(seed.height));
+        heightInput.setBackgroundResource(R.drawable.dialog_input_bg);
+        heightInput.setPadding(fieldPad, dp(12), fieldPad, dp(12));
+        form.addView(heightInput, ui.wrap(dp(8)));
+
+        Dialogs.builder(this)
+                .setTitle(R.string.pad_resolution_custom_title)
+                .setView(form)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    int parsedW = seed.width;
+                    int parsedH = seed.height;
+                    try { parsedW = Integer.parseInt(widthInput.getText().toString().trim()); }
+                    catch (NumberFormatException ignored) { }
+                    try { parsedH = Integer.parseInt(heightInput.getText().toString().trim()); }
+                    catch (NumberFormatException ignored) { }
+                    PadDisplay custom = new PadDisplay(parsedW, parsedH);
+                    if (custom.isNative()) {
+                        prefs.edit().remove(PadDisplay.WIDTH).remove(PadDisplay.HEIGHT).apply();
+                    } else {
+                        prefs.edit().putInt(PadDisplay.WIDTH, custom.width)
+                                .putInt(PadDisplay.HEIGHT, custom.height).apply();
+                    }
+                    hint = getString(R.string.pad_resolution_next_boot);
+                    render();
+                })
+                .show();
     }
 
     private void chooseMacOrientation(Device.MacOrientation current) {

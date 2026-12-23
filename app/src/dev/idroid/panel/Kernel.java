@@ -103,7 +103,8 @@ final class Kernel {
 
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
+        Device device = Device.current(c);
+        if (!device.ios() || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
@@ -115,9 +116,9 @@ final class Kernel {
             Gpu.Probe probe = Gpu.probe(c);
             if (probe.cpuRendering())
                 throw new IOException(c.getString(!Gpu.supportsHost() ? R.string.gpu_required_android
-                        : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
+                        : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(device, false)));
         }
-        offline(c);
+        offline(c, device);
         return boot(c, true);
     }
 
@@ -167,7 +168,7 @@ final class Kernel {
         // Before the options below are taken out: any kernel option makes this a custom boot.
         boolean customArgs = !extra.isEmpty();
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
-        if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
+        if (!device.ios()) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
@@ -216,9 +217,11 @@ final class Kernel {
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
-        boolean sileoSetting = !safe && device == Device.PHONE
+        boolean sileoSetting = !safe && device.ios()
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
+        PadDisplay padDisplay = null;
+        String padPanelSpec = null, padPanelMode = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -233,6 +236,10 @@ final class Kernel {
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
+        } else if (device == Device.PAD) {
+            padDisplay = Device.padDisplay(c);
+            padPanelSpec = padDisplay.effectiveSpec(extra);
+            padPanelMode = PadDisplay.modeOf(padPanelSpec);
         } else if (device == Device.MAC) {
             // fwprep job (in GuestFiles.install) writes the macOS display override from
             // mac-panel, so record the effective geometry, including any valid --panel
@@ -265,7 +272,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep);
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep, padPanelMode);
             } finally {
                 awaitPrep.run();
             }
@@ -278,6 +285,10 @@ final class Kernel {
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
+        if (device == Device.PAD && padDisplay != null && !padDisplay.isNative() && !PadDisplay.overrides(extra)) {
+            cmd.add("--panel");
+            cmd.add(padDisplay.spec());
+        }
         if (device == Device.MAC) {
             cmd.add("--panel");
             cmd.add(macPanelSpec);
@@ -623,7 +634,11 @@ final class Kernel {
     }
 
     static synchronized void offline(Context c) throws IOException {
-        switchTo(c, Device.PHONE);
+        offline(c, Device.PHONE);
+    }
+
+    static synchronized void offline(Context c, Device device) throws IOException {
+        switchTo(c, device);
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
             File[] all = new File("/proc").listFiles();

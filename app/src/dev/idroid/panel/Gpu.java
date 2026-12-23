@@ -206,6 +206,15 @@ final class Gpu {
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
             boolean enableCamera, Runnable beforeOptions) {
+        return start(c, home, display, lighter, enableCamera, beforeOptions, null);
+    }
+
+    /**
+     * Same as {@link #start(Context, File, PhoneDisplay, PhoneDisplay, boolean, Runnable)}, with an
+     * optional explicit {@code WxH} panel mode (used for iPad resolution overrides).
+     */
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean enableCamera, Runnable beforeOptions, String panelModeOverride) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -229,7 +238,7 @@ final class Gpu {
             List<Attempt> order = attempts(c, home, policy);
             log.delete();
             boolean prepDone = false;
-            if (beforeOptions != null && needsIdentityPanel(device, display)) {
+            if (beforeOptions != null && needsIdentityPanel(device, display, panelModeOverride)) {
                 beforeOptions.run();
                 prepDone = true;
             }
@@ -251,6 +260,8 @@ final class Gpu {
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
+                } else if (panelModeOverride != null) {
+                    Collections.addAll(cmd, "--mode", panelModeOverride);
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
@@ -300,7 +311,11 @@ final class Gpu {
     }
 
     static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
-        return device != Device.MAC && device != Device.WATCH && display == null;
+        return needsIdentityPanel(device, display, null);
+    }
+
+    static boolean needsIdentityPanel(Device device, PhoneDisplay display, String panelModeOverride) {
+        return device != Device.MAC && device != Device.WATCH && display == null && panelModeOverride == null;
     }
 
     private static boolean hasCameraProvider(File home) {
