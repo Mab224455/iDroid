@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="pad_display">显示</string>
+    <string name="pad_points">界面大小</string>
+    <string name="pad_points_help">真实 iPad 的布局：点数越少，界面越大。每个尺寸都是真实 iPad 的屏幕点数（iPad mini、iPad 9、11 英寸和 12.9 英寸 iPad Pro），高度一并匹配，因此 iPadOS 会按该 iPad 的方式排布界面。所有 iPad 都是 2× 屏幕，iPadOS 没有 1× 缩放，因此绘制的像素数随尺寸变化：744 点为 1488 × 2266，1024 点为 2048 × 2732。更小的宽度会切换成手机布局，因此不提供。下次打开 iPad 时生效。</string>
+    <string name="pad_points_native">宽 %1$d 点 · 以 2× 渲染时与当前屏幕的分辨率一致</string>
+    <string name="pad_points_auto_native">自动 · 宽 %1$d 点（%2$s，按 %3$d× 渲染，原生 1:1）</string>
+    <string name="pad_next_boot">已保存。在安卓应用设置里强制停止 iDroid 并重新打开后生效。默认 744 点、按 2× 渲染。</string>
+</resources>

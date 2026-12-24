@@ -1,14 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="pad_display">Display</string>
-    <string name="pad_resolution">Display resolution</string>
-    <string name="pad_resolution_native">%1$d × %2$d · Native (%3$d × %4$d pt @2×)</string>
-    <string name="pad_resolution_preset">%1$d × %2$d · %3$d%% pixels (%4$d × %5$d pt @2×)</string>
-    <string name="pad_resolution_custom">%1$d × %2$d · Custom (%3$d × %4$d pt @2×)</string>
-    <string name="pad_resolution_custom_item">Custom resolution…</string>
-    <string name="pad_resolution_tablet_fit">%1$d × %2$d · Match tablet aspect (%3$d%% pixels)</string>
-    <string name="pad_resolution_custom_title">Custom iPad resolution</string>
-    <string name="pad_resolution_custom_hint">Portrait width and height in pixels (320–4096, rounded to even numbers). Changing the aspect ratio can reduce black bars on wide tablets, though some apps may lay out differently. Applies at the next iPad boot.</string>
-    <string name="pad_resolution_next_boot">Saved. Restart iPadOS (or force stop iDroid) to apply. Default is 1488 × 2266.</string>
-    <string name="pad_resolution_help">Sets the resolution iPadOS renders at while keeping @2× scaling. Lowering it significantly reduces GPU and memory load on high-resolution tablets. Changes take effect at the next iPad boot.</string>
+    <string name="pad_points">Interface size</string>
+    <string name="pad_points_help">A real iPad\'s layout: fewer points enlarge the interface. Each size is a real iPad\'s screen in points (iPad mini, iPad 9, iPad Pro 11" and 12.9"), height included, so iPadOS lays its interface out as it does on that iPad. Every iPad is a 2× screen and iPadOS has no 1× scale, so the pixels drawn follow the size: 1488 × 2266 at 744 pt, 2048 × 2732 at 1024 pt. A smaller width would switch iPadOS to its phone layout, so none is offered. Applies at the next iPad boot.</string>
+    <string name="pad_points_native">%1$d pt wide · matches this screen\'s resolution at 2×</string>
+    <string name="pad_points_auto_native">Auto · %1$d pt (%2$s at %3$d×, native 1:1)</string>
+    <string name="pad_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply. Default is 744 pt at 2×.</string>
 </resources>

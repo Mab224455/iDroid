@@ -221,7 +221,7 @@ final class Kernel {
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
         PadDisplay padDisplay = null;
-        String padPanelSpec = null, padPanelMode = null;
+        String padPanelMode = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
@@ -237,9 +237,15 @@ final class Kernel {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
         } else if (device == Device.PAD) {
-            padDisplay = Device.padDisplay(c);
-            padPanelSpec = padDisplay.effectiveSpec(extra);
-            padPanelMode = PadDisplay.modeOf(padPanelSpec);
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PadDisplay.PREFS, Context.MODE_PRIVATE);
+            try {
+                padDisplay = Device.padDisplay(c,
+                        prefs.getInt(PadDisplay.WIDTH, PadDisplay.WIDTHS[0])).effective(extra);
+            } catch (IllegalArgumentException e) {
+                return launchFailed(c, boot, "Invalid pad display option", e);
+            }
+            // The GPU's host draws the panel's pixels; identity tells the guest to lay them out.
+            padPanelMode = padDisplay == null ? null : padDisplay.mode();
         } else if (device == Device.MAC) {
             // fwprep job (in GuestFiles.install) writes the macOS display override from
             // mac-panel, so record the effective geometry, including any valid --panel
@@ -285,8 +291,8 @@ final class Kernel {
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
         if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
-        if (device == Device.PAD && padDisplay != null && !padDisplay.isNative() && !PadDisplay.overrides(extra)) {
-            cmd.add("--panel");
+        if (device == Device.PAD && padDisplay != null) {
+            cmd.add("--pad-display");
             cmd.add(padDisplay.spec());
         }
         if (device == Device.MAC) {

@@ -1096,8 +1096,8 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.pad_display,
                     "ipad tablet screen display resolution size scale pixel perfect 分辨率 显示 缩放",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.pad_resolution,
-                    "ipad resolution size width height 1488 1280 1152 1024 896 custom gpu 分辨率",
+            indexSetting(R.string.pad_points,
+                    "ipad interface size points zoom layout pt 744 810 834 1024 界面 大小 点",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.phone_pixel_perfect,
                     "pixel perfect alignment 1:1 像素 精确 对齐",
@@ -1660,10 +1660,10 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.PAD) {
             android.content.SharedPreferences padPrefs = getSharedPreferences(PadDisplay.PREFS, MODE_PRIVATE);
-            PadDisplay pad = Device.padDisplay(this);
+            PadDisplay pad = Device.padDisplay(this, padPrefs.getInt(PadDisplay.WIDTH, PadDisplay.WIDTHS[0]));
             LinearLayout screen = group(getString(R.string.pad_display));
-            ui.row(screen, getString(R.string.pad_resolution), padResolutionLabel(pad),
-                    R.string.pad_resolution_help, v -> choosePadResolution(padPrefs, pad));
+            ui.row(screen, getString(R.string.pad_points), padPointsLabel(pad),
+                    R.string.pad_points_help, v -> choosePadSize(padPrefs, pad));
             ui.footer(screen, hint != null ? hint
                     : current.words(getString(R.string.display_next_boot)));
             ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
@@ -2242,114 +2242,38 @@ public final class SettingsActivity extends Activity {
         }
     }
 
-    private String padResolutionLabel(PadDisplay d) {
-        if (d.isNative()) {
-            return getString(R.string.pad_resolution_native, d.width, d.height, d.pointWidth(), d.pointHeight());
+    /** A width in points, or Auto (the largest real iPad width this screen draws without supersampling). */
+    private String padPointsLabel(PadDisplay current) {
+        if (current.requestedWidth != PadDisplay.AUTO)
+            return getString(current.nativeFit() ? R.string.pad_points_native : R.string.phone_points,
+                    current.points);
+        PadDisplay fit = Device.padDisplay(this, PadDisplay.AUTO);
+        int res;
+        switch (fit.autoFit()) {
+            case NATIVE: res = R.string.pad_points_auto_native; break;
+            case FITS: res = R.string.phone_points_auto; break;
+            case MIN_WIDTH: res = R.string.phone_points_auto_min; break;
+            default: res = R.string.phone_points_auto_fallback; break;
         }
-        if (d.isCustom()) {
-            return getString(R.string.pad_resolution_custom, d.width, d.height, d.pointWidth(), d.pointHeight());
-        }
-        return getString(R.string.pad_resolution_preset, d.width, d.height, d.pixelPercent(),
-                d.pointWidth(), d.pointHeight());
+        return getString(res, fit.points, fit.mode(), PadDisplay.SCALE);
     }
 
-    private void choosePadResolution(android.content.SharedPreferences prefs, PadDisplay current) {
-        int[] dm = Device.macLocalDisplayMetrics(this);
-        PadDisplay tabletFit = PadDisplay.fitAspect(dm[0], dm[1], 1024);
-        boolean showFit = tabletFit != null && !tabletFit.isNative() && tabletFit.presetIndex() < 0;
-        java.util.List<PadDisplay> choices = new java.util.ArrayList<>();
-        java.util.List<String> labels = new java.util.ArrayList<>();
-        int checked = -1;
-        for (int[] p : PadDisplay.PRESETS) {
-            PadDisplay d = new PadDisplay(p[0], p[1]);
-            if (d.width == current.width && d.height == current.height) checked = choices.size();
-            choices.add(d);
-            labels.add(padResolutionLabel(d));
+    private void choosePadSize(android.content.SharedPreferences prefs, PadDisplay current) {
+        int[] choices = new int[PadDisplay.WIDTHS.length + 1];
+        choices[0] = PadDisplay.AUTO;
+        System.arraycopy(PadDisplay.WIDTHS, 0, choices, 1, PadDisplay.WIDTHS.length);
+        String[] labels = new String[choices.length];
+        int checked = 0;
+        for (int i = 0; i < choices.length; i++) {
+            int n = choices[i];
+            if (n == current.requestedWidth) checked = i;
+            labels[i] = padPointsLabel(Device.padDisplay(this, n));
         }
-        if (showFit) {
-            if (tabletFit.width == current.width && tabletFit.height == current.height)
-                checked = choices.size();
-            choices.add(tabletFit);
-            labels.add(getString(R.string.pad_resolution_tablet_fit,
-                    tabletFit.width, tabletFit.height, tabletFit.pixelPercent()));
-        }
-        if (checked < 0) checked = choices.size();
-        labels.add(current.isCustom()
-                ? padResolutionLabel(current) + " — " + getString(R.string.pad_resolution_custom_item)
-                : getString(R.string.pad_resolution_custom_item));
-        ui.choose(getString(R.string.pad_resolution), labels.toArray(new String[0]), checked, which -> {
-            if (which == choices.size()) {
-                promptPadCustomResolution(prefs, current, tabletFit);
-                return;
-            }
-            PadDisplay picked = choices.get(which);
-            if (picked.isNative()) {
-                prefs.edit().remove(PadDisplay.WIDTH).remove(PadDisplay.HEIGHT).apply();
-            } else {
-                prefs.edit().putInt(PadDisplay.WIDTH, picked.width)
-                        .putInt(PadDisplay.HEIGHT, picked.height).apply();
-            }
-            hint = getString(R.string.pad_resolution_next_boot);
+        ui.choose(getString(R.string.pad_points), labels, checked, which -> {
+            prefs.edit().putInt(PadDisplay.WIDTH, choices[which]).apply();
+            hint = getString(R.string.pad_next_boot);
             render();
         });
-    }
-
-    private void promptPadCustomResolution(android.content.SharedPreferences prefs, PadDisplay current,
-                                           PadDisplay tabletFit) {
-        PadDisplay seed = current.isCustom() ? current : (tabletFit != null ? tabletFit : current);
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(24), dp(8), dp(24), dp(4));
-
-        TextView note = new TextView(this);
-        note.setText(R.string.pad_resolution_custom_hint);
-        note.setTextColor(GREY);
-        note.setTextSize(13);
-        form.addView(note);
-
-        int fieldPad = dp(14);
-        EditText widthInput = new EditText(this);
-        widthInput.setHint(R.string.mac_desktop_custom_width);
-        widthInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        widthInput.setTextColor(WHITE);
-        widthInput.setHintTextColor(GREY);
-        widthInput.setText(String.valueOf(seed.width));
-        widthInput.setBackgroundResource(R.drawable.dialog_input_bg);
-        widthInput.setPadding(fieldPad, dp(12), fieldPad, dp(12));
-        form.addView(widthInput, ui.wrap(dp(12)));
-
-        EditText heightInput = new EditText(this);
-        heightInput.setHint(R.string.mac_desktop_custom_height);
-        heightInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        heightInput.setTextColor(WHITE);
-        heightInput.setHintTextColor(GREY);
-        heightInput.setText(String.valueOf(seed.height));
-        heightInput.setBackgroundResource(R.drawable.dialog_input_bg);
-        heightInput.setPadding(fieldPad, dp(12), fieldPad, dp(12));
-        form.addView(heightInput, ui.wrap(dp(8)));
-
-        Dialogs.builder(this)
-                .setTitle(R.string.pad_resolution_custom_title)
-                .setView(form)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    int parsedW = seed.width;
-                    int parsedH = seed.height;
-                    try { parsedW = Integer.parseInt(widthInput.getText().toString().trim()); }
-                    catch (NumberFormatException ignored) { }
-                    try { parsedH = Integer.parseInt(heightInput.getText().toString().trim()); }
-                    catch (NumberFormatException ignored) { }
-                    PadDisplay custom = new PadDisplay(parsedW, parsedH);
-                    if (custom.isNative()) {
-                        prefs.edit().remove(PadDisplay.WIDTH).remove(PadDisplay.HEIGHT).apply();
-                    } else {
-                        prefs.edit().putInt(PadDisplay.WIDTH, custom.width)
-                                .putInt(PadDisplay.HEIGHT, custom.height).apply();
-                    }
-                    hint = getString(R.string.pad_resolution_next_boot);
-                    render();
-                })
-                .show();
     }
 
     private void chooseMacOrientation(Device.MacOrientation current) {

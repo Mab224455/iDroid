@@ -66,7 +66,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--device-model MODEL] [--phone-display WxH@SCALE] [--pad-display WxH@2] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
   const char* root = nullptr;
   const char* device_model = nullptr;
   const char* display = nullptr;
+  const char* pad_display = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
@@ -166,6 +167,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--device-model") && i + 1 < argc) device_model = argv[++i];
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
+    else if (!strcmp(argv[i], "--pad-display") && i + 1 < argc) pad_display = argv[++i];
     else if (!strcmp(argv[i], "--dynamic-island") && i + 1 < argc) {
       const char* how = argv[++i];
       if (strcmp(how, "always") && strcmp(how, "activities")) usage();
@@ -300,6 +302,13 @@ int main(int argc, char** argv) {
     iokit::g_panel_height = phone.panel_height;
     iokit::g_panel_ppi = phone.panel_ppi;
   }
+  if (pad_display) {
+    if (!identity::configure_pad_display(pad_display)) usage();
+    const auto& pad = identity::get();
+    iokit::g_panel_width = pad.panel_width;
+    iokit::g_panel_height = pad.panel_height;
+    iokit::g_panel_ppi = pad.panel_ppi;
+  }
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
@@ -329,10 +338,10 @@ int main(int argc, char** argv) {
   if (identity::ios() && !scratch) {
     // MobileGestalt caches its answers, main-screen-width, -height and -scale among them, and
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
-    // changes. iDroid's does (--phone-display / --pad-display): SpringBoard would lay the home
-    // screen out for the cached screen (icons of a smaller layout on a larger screen). The
-    // cache is dropped when the display, whether it has a Dynamic Island (--dynamic-island, the
-    // device tree's shape of it), or the overridden --device-model differs from the last
+    // changes. iDroid's does (--phone-display / --pad-display / --panel): SpringBoard would lay
+    // the home screen out for the cached screen (icons of a smaller layout on a larger screen).
+    // The cache is dropped when the display, whether it has a Dynamic Island (--dynamic-island,
+    // the device tree's shape of it), or the overridden --device-model differs from the last
     // boot's, recorded beside the root. The display is the one IOKit describes: --panel's
     // where it is given.
     const auto& phone = identity::get();

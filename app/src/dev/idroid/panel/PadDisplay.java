@@ -5,128 +5,149 @@ package dev.idroid.panel;
 import java.util.List;
 
 /**
- * The iPad's panel resolution for one boot (passed as {@code --panel WxH@PPI} and
- * {@code gpu-host --mode WxH}). Keeps iPad14,1's {@code @2x} backing scale and lets users
- * lower the rendered pixel count on high-resolution tablets or match a custom aspect ratio.
+ * The iPad's logical size and the pixels drawn per point, fixed for one boot (passed as
+ * {@code --pad-display WxH@2}). A real iPad's layout in points and its own aspect: iPad mini 6
+ * (744 x 1133 pt, 1488 x 2266 px), iPad 9 (810 x 1080 pt), iPad Pro 11" (834 x 1194 pt) and
+ * iPad Pro 12.9" (1024 x 1366 pt). Fewer points enlarge the interface, as {@link PhoneDisplay}'s
+ * widths do. Every iPad is a 2x screen: iPadOS has no 1x backing scale (it ignores a display
+ * scale below 2 and lays out for half the points, so the interface comes out doubled and
+ * SpringBoard's home screen overlaps), so 2x is the only scale there is.
+ * Below iPad mini's 744 pt the horizontal size class turns compact and iPadOS draws its phone
+ * layouts across the tablet, so no smaller width is offered.
  */
 final class PadDisplay {
-    static final String PREFS = "pad-display", WIDTH = "width", HEIGHT = "height";
+    static final String PREFS = "pad-display", WIDTH = "points";
     static final String PIXEL_PERFECT = "pixel-perfect";
 
-    static final int NATIVE_WIDTH = 1488, NATIVE_HEIGHT = 2266, NATIVE_PPI = 326;
+    static final int AUTO = -1;
+    static final int NATIVE_WIDTH = 1488, NATIVE_PPI = 326;
     static final int SCALE = 2;
-    static final int MIN_SIDE = 320, MAX_SIDE = 4096;
-    static final int MIN_PPI = 120, MAX_PPI = 1000;
 
-    /** Portrait presets keeping iPad14,1's 1488:2266 aspect ratio, with even sides (integer @2x points). */
-    static final int[][] PRESETS = {
-        {1488, 2266},  // Native iPad mini (6th gen), 744x1133 pt @ 2x (100%)
-        {1280, 1948},  // Medium, 640x974 pt @ 2x (~74% pixels)
-        {1152, 1756},  // Balanced, 576x878 pt @ 2x (~60% pixels)
-        {1024, 1560},  // Performance, 512x780 pt @ 2x (~47% pixels)
-        {896, 1364},   // Low, 448x682 pt @ 2x (~36% pixels)
-    };
+    /** Real iPad portrait widths in points (iPadOS regular width), smallest interface first. */
+    static final int[] WIDTHS = {744, 810, 834, 1024};
 
+    /** Corresponding real iPad portrait heights in points. */
+    static final int[] HEIGHTS = {1133, 1080, 1194, 1366};
+
+    private final int hostShort, hostLong;
+    final int requestedWidth, points;
     final int width, height, ppi;
 
-    PadDisplay(int width, int height) {
-        if (width <= 0 || height <= 0) {
-            this.width = NATIVE_WIDTH;
-            this.height = NATIVE_HEIGHT;
+    PadDisplay(int requested) {
+        this(requested, 0, 0);
+    }
+
+    PadDisplay(int requested, int shortSide, int longSide) {
+        hostShort = shortSide;
+        hostLong = longSide;
+        if (requested == AUTO) {
+            requestedWidth = AUTO;
+            points = autoPoints(hostShort);
         } else {
-            int a = clampSide(width);
-            int b = clampSide(height);
-            // iPad14,1 boots in portrait (PanelView rotates automatically).
-            this.width = Math.min(a, b);
-            this.height = Math.max(a, b);
+            int valid = WIDTHS[0];
+            for (int w : WIDTHS) if (w == requested) valid = w;
+            requestedWidth = valid;
+            points = valid;
         }
-        this.ppi = ppiFor(this.width, this.height);
+        width = points * SCALE;
+        height = pointsHeight() * SCALE;
+        // The physical size the PPI describes follows the pixels, as --phone-display's does
+        // for a phone (identity.cpp): (460 * w + 585) / 1170 there, iPad mini's here.
+        ppi = (NATIVE_PPI * width + NATIVE_WIDTH / 2) / NATIVE_WIDTH;
     }
 
-    /** Clamps a side to ikernel's --panel range and rounds to an even pixel count (integer @2x points). */
-    static int clampSide(int px) {
-        int clamped = Math.max(MIN_SIDE, Math.min(MAX_SIDE, px));
-        return Math.max(MIN_SIDE, Math.min(MAX_SIDE, ((clamped + 1) / 2) * 2));
+    /** Portrait height in points of the matching real iPad geometry. */
+    private int pointsHeight() {
+        for (int i = 0; i < WIDTHS.length; i++)
+            if (WIDTHS[i] == points) return HEIGHTS[i];
+        return HEIGHTS[0];
     }
 
-    /** Scales iPad14,1's published PPI proportionally to the short side, clamped to --panel limits. */
-    static int ppiFor(int width, int height) {
-        int shortSide = Math.min(width, height);
-        int raw = Math.round((float) NATIVE_PPI * shortSide / NATIVE_WIDTH);
-        return Math.max(MIN_PPI, Math.min(MAX_PPI, raw));
+    /** The largest width in points whose pixels fit this screen's short side. */
+    static int autoPoints(int shortSide) {
+        int best = WIDTHS[0];
+        if (shortSide > 0) for (int w : WIDTHS) if (w * SCALE <= shortSide) best = w;
+        return best;
     }
 
-    /** A tablet-aspect portrait resolution capped at {@code maxShort} px wide, or null if unusable. */
-    static PadDisplay fitAspect(int hostA, int hostB, int maxShort) {
-        if (hostA <= 0 || hostB <= 0 || maxShort < MIN_SIDE) return null;
-        int shortSide = Math.min(hostA, hostB);
-        int longSide = Math.max(hostA, hostB);
-        int targetShort = clampSide(Math.min(shortSide, maxShort));
-        int targetLong = clampSide(Math.round((float) targetShort * longSide / shortSide));
-        if (targetShort < MIN_SIDE || targetLong < MIN_SIDE || targetLong > MAX_SIDE) return null;
-        return new PadDisplay(targetShort, targetLong);
+    /** How an Auto width relates to the host panel's physical dimensions (PhoneDisplay.AutoFit). */
+    PhoneDisplay.AutoFit autoFit() {
+        if (hostShort <= 0 || hostLong <= 0) return PhoneDisplay.AutoFit.FALLBACK;
+        if (width == hostShort && height == hostLong) return PhoneDisplay.AutoFit.NATIVE;
+        if (width <= hostShort && height <= hostLong) return PhoneDisplay.AutoFit.FITS;
+        return points == WIDTHS[0] ? PhoneDisplay.AutoFit.MIN_WIDTH : PhoneDisplay.AutoFit.FALLBACK;
     }
 
-    boolean isNative() {
-        return width == NATIVE_WIDTH && height == NATIVE_HEIGHT;
+    /** Whether these pixels are this screen's own, one to one. */
+    boolean nativeFit() {
+        return hostShort > 0 && width == hostShort && height == hostLong;
     }
 
-    int presetIndex() {
-        for (int i = 0; i < PRESETS.length; i++) {
-            if (width == PRESETS[i][0] && height == PRESETS[i][1]) return i;
-        }
-        return -1;
-    }
+    /** The iPad mini 6's own screen: nothing to pass, the firmware's panel as it is. */
+    boolean standard() { return points == WIDTHS[0]; }
 
-    boolean isCustom() {
-        return presetIndex() < 0;
-    }
-
-    int pointWidth() {
-        return width / SCALE;
-    }
-
-    int pointHeight() {
-        return height / SCALE;
-    }
-
-    /** Percentage of native iPad mini (1488x2266) pixels rendered. */
-    int pixelPercent() {
-        return Math.round((long) width * height * 100f / ((long) NATIVE_WIDTH * NATIVE_HEIGHT));
-    }
-
-    String mode() {
-        return width + "x" + height;
-    }
-
-    String spec() {
-        return width + "x" + height + "@" + ppi;
-    }
-
-    /** Whether {@code extra} carries a {@code --panel} option before the guest executable. */
-    static boolean overrides(List<String> extra) {
-        if (extra == null) return false;
-        for (int i = 0; i < extra.size(); ) {
-            String option = extra.get(i++);
-            if (option == null || !option.startsWith("-")) break;
-            int w = BootStats.optionWidth(option);
-            if (w == 1) continue;
-            if (i + w - 1 > extra.size()) break;
-            if (w == 2 && "--panel".equals(option)) return true;
-            i += w - 1;
-        }
+    /**
+     * Check if this display matches a valid real iPad geometry (width and height both in WIDTHS/HEIGHTS).
+     */
+    boolean validRealGeometry() {
+        for (int i = 0; i < WIDTHS.length; i++)
+            if (WIDTHS[i] == points) return HEIGHTS[i] == pointsHeight();
         return false;
     }
 
-    /** Resolves the effective panel spec after any valid {@code --panel} in {@code ikernel.args}. */
-    String effectiveSpec(List<String> extra) {
-        return BootStats.resolvePanelSpec(spec(), extra);
+    String spec() { return mode() + "@" + SCALE; }
+
+    String mode() { return width + "x" + height; }
+
+    private static final class Args {
+        boolean panel, display;
+        String spec;
     }
 
-    /** Extracts the {@code WxH} portion of a {@code WxH@PPI} spec. */
-    static String modeOf(String spec) {
-        if (spec == null) return null;
-        int at = spec.indexOf('@');
-        return at > 0 ? spec.substring(0, at) : spec;
+    private static Args scan(java.util.List<String> args) {
+        Args found = new Args();
+        // Read options as kernel/main.cpp does: up to the guest executable, each with its
+        // values. A value that looks like an option (--only --pad-display) is not one.
+        for (int i = 0; i < args.size(); ) {
+            String option = args.get(i++);
+            if (option == null || !option.startsWith("-")) break;
+            int width = BootStats.optionWidth(option);
+            if (width == 1) continue;
+            if (i + width - 1 > args.size()) {
+                if ("--pad-display".equals(option)) throw new IllegalArgumentException("Invalid --pad-display");
+                break;
+            }
+            if (width > 2) {
+                i += width - 1;
+                continue;
+            }
+            String value = args.get(i++);
+            if ("--panel".equals(option)) found.panel = true;
+            else if ("--pad-display".equals(option)) {
+                found.display = true;
+                found.spec = value;
+            }
+        }
+        return found;
+    }
+
+    /** Whether args carries a real --pad-display option before the guest executable. */
+    static boolean overrides(java.util.List<String> args) {
+        return scan(args).display;
+    }
+
+    /**
+     * The display ikernel actually boots: this one, unless a developer's own --pad-display or
+     * --panel in ikernel.args overrides it (null: the app adds no option of its own), or it is
+     * the iPad's own screen and there is nothing to tell ikernel.
+     */
+    PadDisplay effective(java.util.List<String> args) {
+        Args found = scan(args);
+        if (!found.display) return found.panel ? null : standard() ? null : this;
+        for (int w : WIDTHS) {
+            PadDisplay candidate = new PadDisplay(w);
+            if (candidate.spec().equals(found.spec)) return candidate;
+        }
+        throw new IllegalArgumentException("Invalid --pad-display");
     }
 }

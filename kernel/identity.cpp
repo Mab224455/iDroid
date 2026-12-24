@@ -21,7 +21,7 @@ Identity g_id;
 char g_root_machine[32] = "iPhone14,7";
 bool g_loaded = false;
 bool g_model_overridden = false;
-unsigned g_scale = 3;
+unsigned g_scale = 0;
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
 
@@ -72,7 +72,12 @@ const Identity& get() {
   return g_id;
 }
 
-unsigned display_scale() { return g_scale; }
+unsigned display_scale() {
+  // A phone's firmware is @3x and an iPad's @2x (tools/fwprep/registry.go) until an override
+  // (--phone-display / --pad-display) sets the scale for this boot.
+  if (g_scale) return g_scale;
+  return pad() ? 2 : 3;
+}
 
 bool configure_device_model(const char* model) {
   if (!model || !ios()) return false;
@@ -169,6 +174,33 @@ bool configure_display(const char* spec) {
   return false;
 }
 
+bool configure_pad_display(const char* spec) {
+  if (!pad()) return false;
+  // PadDisplay (app/src/dev/idroid/panel/PadDisplay.java) keeps a real iPad's layout:
+  // its real widths and heights in points (iPad14,1's 744 x 1133, iPad 9's 810 x 1080,
+  // iPad Pro 11"'s 834 x 1194, iPad Pro 12.9"'s 1024 x 1366), at the native 2x. Every iPad
+  // is a 2x screen and iPadOS has no 1x backing scale: it ignores display-scale 1 and lays
+  // out for half the points (the interface comes out doubled, SpringBoard's home screen
+  // overlapping), so 2x is the only scale it takes. The physical size the PPI describes
+  // follows the pixels, as --phone-display's does for a phone, and the scale reaches the
+  // guest through /chosen (iokit.cpp, publish_registry).
+  unsigned w, h, scale;
+  if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3 || scale != 2) return false;
+  static const unsigned kSizes[][2] = {{744, 1133}, {810, 1080}, {834, 1194}, {1024, 1366}};
+  for (const auto& size : kSizes) {
+    if (w != size[0] * scale || h != size[1] * scale) continue;
+    char mode[32];
+    snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
+    if (strcmp(spec, mode)) continue;
+    g_id.panel_width = w;
+    g_id.panel_height = h;
+    g_id.panel_ppi = (326u * w + 744u) / 1488u;  // round(326 * w / 1488)
+    g_scale = scale;
+    return true;
+  }
+  return false;
+}
+
 bool phone() { get(); return strncmp(g_root_machine, "iPhone", 6) == 0; }
 bool homeview() { get(); return strcmp(g_root_machine, "HomeAccessory17,1") == 0; }
 bool tv() {
@@ -178,6 +210,8 @@ bool tv() {
 bool watch() { get(); return strncmp(g_root_machine, "Watch", 5) == 0; }
 bool mac() { get(); return strncmp(g_root_machine, "Mac", 3) == 0; }
 
-bool ios() { return phone() || strncmp(g_root_machine, "iPad", 4) == 0; }
+bool ios() { return phone() || pad(); }
+
+bool pad() { return strncmp(get().machine, "iPad", 4) == 0; }
 
 }  // namespace idroid::identity

@@ -110,9 +110,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean pixelPerfect;
     private volatile boolean aboveNavigationBar;
     private boolean nativeSizeLayout;  // guarded by lock, with screen
-    private final SharedPreferences.OnSharedPreferenceChangeListener phoneDisplayChanged = (prefs, key) -> {
-        if (key == null || pixelPerfectKey.equals(key)) refreshPixelPerfect(prefs);
-    };
+    private final SharedPreferences.OnSharedPreferenceChangeListener phoneDisplayChanged =
+            (prefs, key) -> refreshPixelPerfect(prefs, key);
     /**
      * On iPad and HomeView, two fingers magnify and pan the Android view.
      * The guest keeps its resolution. The corner button passes two-finger gestures
@@ -398,7 +397,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
         } else if (device == Device.PAD) {
-            PadDisplay pad = Device.padDisplay(context);
+            PadDisplay pad = Device.padDisplay(context,
+                    phoneDisplayPrefs.getInt(PadDisplay.WIDTH, PadDisplay.WIDTHS[0]));
             defaultAspect = (float) pad.width / pad.height;
         } else {
             defaultAspect = device.aspect;
@@ -422,7 +422,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onAttachedToWindow();
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
-            refreshPixelPerfect(phoneDisplayPrefs);
+            refreshPixelPerfect(phoneDisplayPrefs, null);
         }
         if (macTouchPrefs != null) {
             macTouchPrefs.registerOnSharedPreferenceChangeListener(macTouchChanged);
@@ -825,7 +825,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         keepMoving();
     }
 
-    private void refreshPixelPerfect(SharedPreferences prefs) {
+    private void refreshPixelPerfect(SharedPreferences prefs, String key) {
+        if (key != null && !pixelPerfectKey.equals(key)) return;
         boolean enabled = prefs.getBoolean(pixelPerfectKey, false);
         if (enabled == pixelPerfect) return;
         cancelTouches();

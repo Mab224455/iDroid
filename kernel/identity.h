@@ -28,8 +28,9 @@ bool model_overridden();
 // override changes from the previous boot. Unmodified iPad boots are left untouched unless an
 // earlier override marker must be cleared. Returns true when the cache/marker was updated.
 bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, bool dynamic_island);
-// Optional phone display for this boot. The dimensions are backing pixels.
+// Optional display overrides for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
+bool configure_pad_display(const char* spec);
 unsigned display_scale();
 
 // Read once a process, from the root set at start.
@@ -40,6 +41,8 @@ bool watch();
 bool homeview();
 bool tv();  // tvOS family, including HomeView
 bool mac();
+// Whether the root is an iPad's.
+bool pad();
 // Whether the root's system is iOS, a phone's or an iPad's (iPadOS): what the two have in
 // common and a watch's has not (launchd's personas).
 bool ios();
