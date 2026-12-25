@@ -104,14 +104,110 @@ final class GuestFiles {
         File downloads = SileoDownload.dir(root.getParentFile());
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            boolean hadBootstrap = SileoBootstrap.isInstalled(root);
             SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
                     root, enableSileo, GuestFiles::setGuestMode);
-            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
+            if (enableSileo && SileoBootstrap.isInstalled(root)) {
+                // The Dopamine compatibility shim (guest/dopamine): libjailbreak.dylib and
+                // libroot.dylib answer the jbclient API for the environment iDroid has, and
+                // jbctl is its command-line front end. Only under a root that has /var/jb.
+                copyCached(c, "assets/dopamine/lib/", new File(root, "private/var/jb/usr/lib"));
+                copyCached(c, "assets/dopamine/bin/", new File(root, "private/var/jb/usr/bin"));
+                // The archive of a first install carries every managed package: its downloads
+                // are done with. On a root that already existed the downloads belong to the
+                // packages it lacks, which installManagedPackages may still be fetching.
+                if (!hadBootstrap) {
+                    SileoDownload.clear(downloads);
+                } else if (!installManagedPackages(c, fwprep, root, downloads)) {
+                    // Nothing is being fetched: the downloads are no longer needed.
+                    SileoDownload.clear(downloads);
+                }
+            } else if (SileoBootstrap.isInstalled(root)) {
+                // Off: nothing will be fetched for this root, so keep no downloads about.
+                SileoDownload.clear(downloads);
+            }
         } catch (IOException e) {
             Log.w(TAG, "cannot prepare rootless bootstrap", e);
             // Not to be tried again at every boot: Settings shows it off and downloads again.
             if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
         }
+    }
+
+    /**
+     * Installs the packages this build manages into a root that already has the bootstrap but
+     * not them: a newer iDroid adds Zebra to a bootstrap the user installed before it was
+     * there. The boot path does no network: a package whose download is not already in
+     * {@code downloads} is fetched in the background for the next boot. A package the user
+     * removed stays removed ({@link SileoBootstrap#installManaged}).
+     *
+     * @return whether a background fetch was started (the downloads must then be kept)
+     */
+    private static boolean installManagedPackages(Context c, File fwprep, File root, File downloads) {
+        java.util.List<SileoDownload.Item> items;
+        try {
+            items = SileoDownload.items(fwprep);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot read the managed package list", e);
+            return false;
+        }
+        File jb = new File(root, "private/var/jb");
+        File status = new File(jb, "Library/dpkg/status");
+        java.util.List<String> missing = new java.util.ArrayList<>();
+        for (String pkg : SileoDownload.packageNames(items)) {
+            // A root that has had the package (installed by this or by the archive of a fresh
+            // install) never gets it again: a user who removes it keeps it removed.
+            if (SileoBootstrap.markedManaged(root, pkg)) continue;
+            boolean have = false;
+            if (status.isFile()) {
+                try {
+                    have = SileoBootstrap.statusHasPackage(status, pkg);
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot read dpkg's status database", e);
+                    have = true;  // leave it: a database that cannot be read is not one to add to
+                }
+            }
+            if (have) {
+                // The package is already in the database: the archive of a fresh install
+                // brought it. Record that, so removing it later is not undone.
+                try {
+                    SileoBootstrap.markManaged(root, pkg, GuestFiles::setGuestMode);
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot record managed package " + pkg, e);
+                }
+                continue;
+            }
+            if (!SileoDownload.packageReady(downloads, items, pkg)) {
+                missing.add(pkg);
+                continue;
+            }
+            try {
+                SileoBootstrap.installManaged(pkg, SileoDownload.packageArchive(fwprep, downloads, pkg),
+                        root, GuestFiles::setGuestMode);
+            } catch (IOException e) {
+                Log.w(TAG, "cannot install managed package " + pkg, e);
+            }
+        }
+        if (!missing.isEmpty()) {
+            fetchManagedPackages(c, items, missing, downloads);
+            return true;
+        }
+        return false;
+    }
+
+    /** Fetches the managed packages the root lacks, in the background, for the next boot. */
+    private static void fetchManagedPackages(Context c, java.util.List<SileoDownload.Item> items,
+            java.util.List<String> pkgs, File downloads) {
+        String agent = "iDroid/" + UpdateCheck.currentVersion(c);
+        new Thread(() -> {
+            for (String pkg : pkgs) {
+                try {
+                    SileoDownload.fetchPackage(items, pkg, downloads, SileoDownload.https(agent),
+                            (doneBytes, total) -> { }, new java.util.concurrent.atomic.AtomicBoolean());
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot fetch managed package " + pkg, e);
+                }
+            }
+        }, "managed-package-fetch").start();
     }
 
     /**
@@ -469,6 +565,31 @@ final class GuestFiles {
         } catch (IOException e) {
             Log.w(TAG, "cannot set the framebuffer's depth", e);
         }
+    }
+
+    /**
+     * Registers the launch daemons of the packages in the root for the next boot.
+     *
+     * A package installed while iOS runs puts its job in /var/jb/Library/LaunchDaemons, and
+     * launchd reads its jobs from its cache only, at boot (fwprep job -packages,
+     * tools/fwprep/pkgjobs.go): the daemon of a package installed mid-session therefore does
+     * not start until the next boot, and this is what makes that boot know of it. Called
+     * when the dpkg database changes, so that a package installed with Sileo or the IPA
+     * installer is in the cache for the boot after it, without waiting for a boot that
+     * happened to come later.
+     *
+     * The boot path does the same for itself (see {@link #install}); this is the one that
+     * runs while the guest is up. It writes the cache only, which launchd reads at boot, so
+     * nothing in the running system changes.
+     *
+     * @return whether the cache could be written
+     */
+    static boolean registerPackageJobs(Context c) {
+        Device device = Device.current(c);
+        if (!device.ios()) return false;
+        File root = new File(Kernel.home(c), "root");
+        if (!SileoBootstrap.isInstalled(root)) return false;
+        return daemonJobs(c, root, true, null, null);
     }
 
     /**

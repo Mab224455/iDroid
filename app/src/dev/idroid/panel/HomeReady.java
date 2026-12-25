@@ -83,7 +83,10 @@ final class HomeReady {
     }
 
     private synchronized void checkRebootRequest() {
-        if (observer == null || activity == null || Device.current(activity) != Device.PHONE) return;
+        // A package manager's reboot ends this guest's userspace and the app starts it again,
+        // on a phone or a pad alike: both run iOS, and both have the one guest that can be
+        // restarted this way (Kernel.boot, its device taken from the settings).
+        if (observer == null || activity == null || !Device.current(activity).ios()) return;
         if (!new File(dir, REBOOT_REQUEST).delete()) return;
         int boot = Kernel.generation();
         Context app = activity.getApplicationContext();

@@ -934,7 +934,7 @@ public final class SettingsActivity extends Activity {
         boolean sileoVisible = ios;
         if (sileoVisible) {
             indexSetting(R.string.settings_sileo,
-                    "sileo jailbreak procursus dpkg apt rootless 越狱 插件 包管理", Page.DEVICE,
+                    "sileo zebra dopamine jailbreak procursus dpkg apt rootless 越狱 插件 包管理", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
             java.io.File home = Kernel.home(this);
             boolean sileoThere = SileoBootstrap.isInstalled(new java.io.File(home, "root"))

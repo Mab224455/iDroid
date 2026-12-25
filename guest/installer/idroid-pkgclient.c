@@ -11,7 +11,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <mach-o/dyld.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,8 +20,14 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+// The host test (tests/host/pkgclientcallertest.cpp) compiles this file with its own answers
+// for the Darwin calls, so the Apple headers and the libproc declarations are left out there.
+#ifndef IDROID_PKGCLIENT_HOST
+#include <mach-o/dyld.h>
+
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize);
+#endif
 
 static const char kPkgSock[] = "/private/var/idroid/pkgd.sock";
 static const uint32_t kPkgMagic = 0x4944504Bu;  // "IDPK"
@@ -69,6 +74,32 @@ static int is_sileo_app_parent(const char *parent_real) {
          strncmp(parent_real, kJbAppsPrefix, sizeof(kJbAppsPrefix) - 1) == 0;
 }
 
+// Any app installed under /var/jb/Applications or in a container may ask for a respring: the
+// package managers besides Sileo (Zebra runs /var/jb/usr/bin/sbreload) and an app whose tweak
+// asks to reload SpringBoard. The caller must be the bundle's own executable
+// (<Name>.app/<Name>), and only the reboot helpers take this path: a request to install or
+// remove packages still needs Sileo (see verify_caller).
+static int is_jb_app_parent(const char *parent_real) {
+  static const char kContainerPrefix[] = "/private/var/containers/Bundle/Application/";
+  static const char kJbAppsPrefix[] = "/private/var/jb/Applications/";
+  if (strncmp(parent_real, kContainerPrefix, sizeof(kContainerPrefix) - 1) != 0 &&
+      strncmp(parent_real, kJbAppsPrefix, sizeof(kJbAppsPrefix) - 1) != 0)
+    return 0;
+  const char *slash = strrchr(parent_real, '/');
+  if (!slash || slash == parent_real) return 0;
+  const char *base = slash + 1;
+  const char *prev = slash - 1;
+  while (prev > parent_real && *prev != '/') --prev;
+  const char *app = prev == parent_real ? prev : prev + 1;  // "<Name>.app"
+  size_t app_len = (size_t)(slash - app);
+  static const char kAppExt[] = ".app";
+  if (app_len <= sizeof(kAppExt) - 1 ||
+      strncmp(app + app_len - (sizeof(kAppExt) - 1), kAppExt, sizeof(kAppExt) - 1) != 0)
+    return 0;
+  size_t name_len = app_len - (sizeof(kAppExt) - 1);
+  return strlen(base) == name_len && strncmp(base, app, name_len) == 0;
+}
+
 static int is_direct_reboot_helper(const char *self_real) {
   return strcmp(self_real, "/private/var/jb/usr/bin/sbreload") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/ldrestart") == 0 ||
@@ -76,51 +107,104 @@ static int is_direct_reboot_helper(const char *self_real) {
          strcmp(self_real, "/private/var/jb/sbin/reboot") == 0;
 }
 
-static void kill_userspace_as_root(void) {
+// The highest pid a guest process can have (kernel/proc.h's kMaxProcs: the process table
+// holds no more, and pids are handed out from 100). A scan past it finds nothing.
+#define PKGCLIENT_MAX_PID 512
+
+// Kills the process whose executable is `target` (a guest path).
+//
+// proc_listpids answers with the whole process table only for root: on iOS a non-root
+// caller is given itself alone, and the same holds for KERN_PROC (bsd_proc.cpp's
+// proc_listpids, bsd_sysctl.cpp's kern_proc_list, tests/guest/fork.c). This runs as the
+// app's user, so the table is not the way to find the process. proc_pidpath is: the path of
+// another pid is answered for any caller (bsd_proc.cpp's PROC_PIDPATHINFO has no can_inspect
+// check), and the pid range is small (PKGCLIENT_MAX_PID), so the scan is a few hundred calls.
+//
+// Signalling it is allowed: SpringBoard, Preferences and Sileo run as mobile, as this does,
+// and proc.cpp's may_signal_locked lets a process signal one of its own uid.
+static void kill_userspace_target(const char *target, int exact) {
+  // Root still has the whole table, and asks for it first: the scan is the fallback.
   int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, NULL, 0);
-  if (bytes <= 0) return;
-  size_t count = (size_t)bytes / sizeof(int32_t) + 32;
-  int32_t *pids = (int32_t *)calloc(count, sizeof(int32_t));
-  if (!pids) return;
-  int got = proc_listpids(1, 0, pids, (int)(count * sizeof(int32_t)));
-  size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
-  static const char *const kTargets[] = {
-      "/Applications/Preferences.app/Preferences",
-      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
-      "Sileo",
-  };
-  for (size_t t = 0; t < 3; ++t) {
-    for (size_t i = 0; i < n; ++i) {
-      if (pids[i] <= 1) continue;
-      char p[4096];
-      if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0) {
-        if (strcmp(p, kTargets[t]) == 0 ||
-            (strcmp(kTargets[t], "Sileo") == 0 && strstr(p, "/Sileo.app/Sileo") != NULL)) {
+  if (bytes > 0) {
+    size_t count = (size_t)bytes / sizeof(int32_t) + 32;
+    int32_t *pids = (int32_t *)calloc(count, sizeof(int32_t));
+    if (pids) {
+      int got = proc_listpids(1, 0, pids, (int)(count * sizeof(int32_t)));
+      size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (pids[i] <= 1) continue;
+        char p[4096];
+        if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0 &&
+            (exact ? strcmp(p, target) == 0 : strstr(p, target) != NULL)) {
           kill(pids[i], SIGKILL);
         }
       }
+      free(pids);
+      if (n > 1) return;  // the table was ours: nothing was hidden from it
     }
   }
-  free(pids);
+  for (int pid = 2; pid < PKGCLIENT_MAX_PID; ++pid) {
+    char p[4096];
+    if (proc_pidpath(pid, p, (uint32_t)sizeof p) <= 0) continue;
+    if (exact ? strcmp(p, target) == 0 : strstr(p, target) != NULL) kill(pid, SIGKILL);
+  }
+}
+
+static void kill_userspace_as_root(void) {
+  kill_userspace_target("/Applications/Preferences.app/Preferences", 1);
+  kill_userspace_target("/System/Library/CoreServices/SpringBoard.app/SpringBoard", 1);
+  kill_userspace_target("/Sileo.app/Sileo", 0);
+}
+
+static void kill_backboardd(void) {
+  kill_userspace_target("/usr/libexec/backboardd", 1);
+}
+
+// What a launchctl subcommand this cannot do is told: a package that loads its daemon
+// through launchctl gets the reason, not a silent success. launchd here is the firmware's,
+// unpatched: it reads its jobs from /System/Library/xpc/launchd.plist only and has no
+// bootstrap domain for /var/jb, so a job a package has put in LaunchDaemons cannot be
+// loaded into the running system. fwprep job -packages puts it in that cache for the next
+// boot (tools/fwprep/pkgjobs.go, docs/development.md).
+static int launchctl_unsupported(const char *sub) {
+  fprintf(stderr,
+          "launchctl: %s is not supported here: launchd loads its jobs from its cache at boot,\n"
+          "  so a job in /var/jb/Library/LaunchDaemons starts at the next boot, not now\n",
+          sub);
+  return 1;
 }
 
 static int run_direct_reboot_as_root(const char *self_real, int argc, char **argv) {
   const char *base = strrchr(self_real, '/');
   base = base ? base + 1 : self_real;
   if (strcmp(base, "launchctl") == 0) {
-    if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
+    if (argc < 2) return launchctl_unsupported("(no subcommand)");
+    if (strcmp(argv[1], "reboot") == 0) {
       kill_userspace_as_root();
       return 0;
     }
-    if (argc >= 3 && (strcmp(argv[1], "kickstart") == 0 || strcmp(argv[1], "stop") == 0)) {
+    if (strcmp(argv[1], "kickstart") == 0 || strcmp(argv[1], "stop") == 0) {
       for (int i = 2; i < argc; ++i) {
+        // SpringBoard is what a respring restarts. backboardd is the same request written
+        // another way (Zebra's fallback): it draws the screen and launchd keeps it alive, so
+        // ending it reloads the UI just as sbreload does. Only that one process is ended
+        // then, not the userspace kill SpringBoard's own name asks for.
         if (strcasestr(argv[i], "SpringBoard") != NULL) {
           kill_userspace_as_root();
           return 0;
         }
+        if (strcasestr(argv[i], "backboardd") != NULL) {
+          kill_backboardd();
+          return 0;
+        }
       }
+      // A kickstart or stop of some other service: nothing here can do it.
+      return launchctl_unsupported(argv[1]);
     }
-    return 0;
+    // load, unload, bootstrap, bootout, enable, disable, list, print: none of these can be
+    // answered by a launchctl that is not launchd's own. Saying so beats returning 0, which
+    // reads to the caller as a job that loaded and then never ran.
+    return launchctl_unsupported(argv[1]);
   }
   kill_userspace_as_root();
   return 0;
@@ -144,8 +228,13 @@ static int verify_caller(char *self_real, size_t self_cap, int *out_direct_helpe
 
   if (is_direct_reboot_helper(self_real)) {
     *out_direct_helper = 1;
+    // Sileo keeps the pkgd round-trip it has always had. Any other app asking for a
+    // respring (Zebra's sbreload, a tweak's app) is answered here, the same as the
+    // euid 0 case: the request is only a restart, and pkgd's own peer check would
+    // refuse a caller that is not Sileo.
     if (have_parent && is_sileo_app_parent(parent_real)) return 1;
     if (geteuid() == 0) return 2;
+    if (have_parent && is_jb_app_parent(parent_real)) return 2;
     return 0;
   }
 

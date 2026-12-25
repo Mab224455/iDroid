@@ -249,8 +249,13 @@ host scripts. To add a new patch to the shared cache:
   `fwprep job -packages`, which copies the jobs packages have put in
   `/var/jb/Library/LaunchDaemons/*.plist` into that cache (`tools/fwprep/pkgjobs.go`), under
   keys in `/System/Library/LaunchDaemons/`: launchd starts no job whose key is elsewhere. A
-  job starts at the boot after its package is installed (there is no `launchctl load`) and
-  runs as root unless it names a user. One that takes the label or a Mach service of
+  job starts at the boot after its package is installed and runs as root unless it names a
+  user. There is no `launchctl load`: launchd here is the firmware's, unpatched, so a job
+  cannot be added to a running system, and `launchctl load`/`bootstrap` answers with that
+  (a non-zero status and a line on stderr) rather than reporting a job that never ran.
+  A package installed while iOS runs is picked up for the next boot: the app watches the
+  dpkg database (`app/src/dev/idroid/panel/PackageJobs.java`) and runs `fwprep job -packages`
+  again when it changes. One that takes the label or a Mach service of
   another job in the cache, or has no label or program, is left out; `files/fwprep-job.log`
   names each job taken and each left out, with the reason. With the setting off, and in a
   safe boot, none of them is in the cache.
@@ -278,5 +283,35 @@ host scripts. To add a new patch to the shared cache:
   a tweak installed later reaches a daemon at the next boot. Never `launchd` or iDroid's own
   daemons. A daemon that crashes three times with tweaks starts without them until the next
   boot (`ikernel.log` says so).
+- **Package managers in the bootstrap:** the archive `fwprep sileo tar` makes carries two
+  package managers — Sileo and Zebra (`tools/fwprep/sileo.go`'s `sileoInputs`, each with its
+  size and SHA-256). Zebra is installed beside Sileo, never over it: both read the same apt
+  sources and the same dpkg database. Zebra's `supersling` is not shipped (the deb has
+  none); on iOS 13+ Zebra instead spawns with a persona whose uid/gid are 0, which `ikernel`
+  honours (`kernel/proc.cpp`, `adopt_persona`). Its entitlements (`com.apple.private.security.no-sandbox`,
+  `com.apple.private.spawn-subsystem-root`, `com.apple.private.xpc.persona-manager`) survive
+  the installer's ad hoc re-signing (`guest/installer/adhoc_sign.h` merges, it does not
+  replace).
+- **A package added to a root that already exists:** a user who installed the bootstrap
+  before Zebra was in the archive gets it on a later boot. Each package's members are also
+  written under `/var/jb/Library/idroid/managed/` as `<pkg>.files` (the paths it owns) and
+  `<pkg>.stanza` (its control stanza), and `fwprep sileo pkg DOWNLOADS PACKAGE` writes that
+  one package's archive; `SileoBootstrap.installManaged` extracts it and appends the stanza
+  to dpkg's status database. `<pkg>.installed` records that the root has had the package, so
+  a user who removes it with dpkg keeps it removed (the boot path does no network: a package
+  not already downloaded is fetched in the background for the next boot).
+- **The Dopamine compatibility shim (`guest/dopamine`, `scripts/build-dopamine.sh`):**
+  iDroid is not jailbroken in the Dopamine sense — there is no XNU to patch — but packages
+  and tweaks written for a Dopamine device call `libjailbreak`'s `jbclient_*` API.
+  `libjailbreak.dylib` and `libroot.dylib` (one source, two install names) answer the part
+  that describes the environment: `/var/jb` as the root, the boot UUID, `process_checkin`,
+  trust and revalidate as no-ops (iDroid verifies no signature), `get_root`/`drop_root`
+  through the process's own credential. What would need a kernel — `get_physrw`,
+  `steal_ucred`, `set_mac_label`, the trust cache, `kread*`/`kwrite*` — fails and leaves its
+  output alone, so a caller that checks takes its own fallback. `jbctl` is the command-line
+  front end (respring and `reboot_userspace` hand off to iDroid's helpers, the latter by
+  writing `/private/var/idroid/reboot-request`). The sources are freestanding C, built on a
+  Mac with `xcrun` and on Linux with the NDK's clang and `ld64.lld` (the two `.tbd` stubs
+  beside them stand in for `libSystem` and `libjailbreak`).
 - **Unsigned guest binaries:** `dyld` refuses unsigned code in the root; an ad hoc signature
   (`codesign -s -`) is enough.

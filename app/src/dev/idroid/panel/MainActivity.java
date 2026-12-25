@@ -52,6 +52,7 @@ public class MainActivity extends Activity {
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
     private HomeReady homeReady;
+    private PackageJobs packageJobs;
     private OrientationLockSync orientationLock;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private DisplayManager displayManager;
@@ -481,6 +482,7 @@ public class MainActivity extends Activity {
                     }
                 });
             });
+            packageJobs = new PackageJobs(this);
         }
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         performance = new PerformanceOverlay(this, panel);
@@ -1545,6 +1547,7 @@ public class MainActivity extends Activity {
                     if (!startLink.stopped() && !linkRetiring) homeReady.start();
                 }
             }
+            if (packageJobs != null) packageJobs.start();
             panel.clearFailure(first || Kernel.started());
             if (first)
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
@@ -1908,6 +1911,7 @@ public class MainActivity extends Activity {
             stopLink();
         }
         if (homeReady != null) homeReady.stop();
+        if (packageJobs != null) packageJobs.stop();
         if (external != null) external.stop();
         hasSyncedRefresh = false;
         powerSave = false;

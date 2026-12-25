@@ -105,6 +105,7 @@ scripts/build-audio.sh              # speaker driver -> build/guest-audio
 scripts/build-gamepad.sh            # controller feedback plugin -> build/guest-gamepad
 scripts/build-dns.sh                # DNS bridge for Network.framework -> build/guest-dns
 scripts/build-installer.sh          # IPA installer, Maps widget, share/Files, sensors -> build/guest-installer
+scripts/build-dopamine.sh           # Dopamine compat shim (libjailbreak/libroot, jbctl) -> build/dopamine
 scripts/build-location.sh           # location daemon -> build/guest-location
 scripts/build-cellular.sh           # mobile signal in the status bar -> build/guest-cellular
 scripts/build-apk.sh                # Android APK -> build/apk/idroid.apk

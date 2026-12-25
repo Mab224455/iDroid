@@ -72,6 +72,8 @@ HOST_TESTS="
   procstatparsetest
   xattrtest
   pkgspawntest
+  dopamineshimtest
+  pkgclientcallertest
   bundletest
   bluetoothtest
   bluetoothaudiotest
@@ -267,6 +269,11 @@ if [ -x "$CXX" ]; then
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test pkgspawntest  tests/host/pkgspawntest.cpp
+  # The Dopamine shim is freestanding C for the guest; the host build defines
+  # IDROID_SHIM_HOST so it takes the host's libc for the calls it makes.
+  link_test dopamineshimtest -DIDROID_SHIM_HOST tests/host/dopamineshimtest.cpp
+  # idroid-pkgclient's caller verification, with the host's answers for the Darwin calls.
+  link_test pkgclientcallertest -DIDROID_PKGCLIENT_HOST tests/host/pkgclientcallertest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
@@ -430,6 +437,14 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/pkgspawntest.cpp -o build/host/pkgspawntest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/dopamineshimtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -DIDROID_SHIM_HOST \
+    tests/host/dopamineshimtest.cpp -o build/host/dopamineshimtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/pkgclientcallertest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -DIDROID_PKGCLIENT_HOST \
+    tests/host/pkgclientcallertest.cpp -o build/host/pkgclientcallertest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

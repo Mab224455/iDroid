@@ -107,6 +107,8 @@ func usage() {
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
        fwprep sileo list
-       fwprep sileo tar DOWNLOADS > JB.tar`)
+       fwprep sileo managed
+       fwprep sileo tar DOWNLOADS > JB.tar
+       fwprep sileo pkg DOWNLOADS PACKAGE > PKG.tar`)
 	os.Exit(2)
 }

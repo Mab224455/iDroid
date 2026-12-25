@@ -35,13 +35,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class SileoDownload {
     static final class Item {
         final String name, sha256, url;
+        /** The package's own name from its control file, "" for the bootstrap. */
+        final String pkg;
         final long size;
 
         Item(String name, long size, String sha256, String url) {
+            this(name, size, sha256, url, "");
+        }
+
+        Item(String name, long size, String sha256, String url, String pkg) {
             this.name = name;
             this.size = size;
             this.sha256 = sha256;
             this.url = url;
+            this.pkg = pkg;
         }
     }
 
@@ -81,7 +88,10 @@ final class SileoDownload {
         dir.delete();
     }
 
-    /** What fwprep names: lines of name, size, SHA-256 and URL, tabs between. */
+    /**
+     * What fwprep names: lines of name, size, SHA-256, URL and the package's own name (a fifth
+     * column, "-" for the bootstrap), tabs between.
+     */
     static List<Item> parse(String listing) throws IOException {
         List<Item> items = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -89,7 +99,7 @@ final class SileoDownload {
             if (line.isEmpty()) continue;
             String[] f = line.split("\t");
             try {
-                if (f.length != 4 || f[0].isEmpty() || f[0].contains("/") || f[0].contains("\\")
+                if ((f.length != 4 && f.length != 5) || f[0].isEmpty() || f[0].contains("/") || f[0].contains("\\")
                         || f[0].startsWith(".") || f[0].indexOf('\0') >= 0 || f[0].indexOf('\r') >= 0
                         || !seen.add(f[0])
                         || !f[2].matches("[0-9a-fA-F]{64}")
@@ -98,7 +108,8 @@ final class SileoDownload {
                 }
                 long size = Long.parseLong(f[1]);
                 if (size < 0) throw new IOException("unexpected line from fwprep: " + line);
-                items.add(new Item(f[0], size, f[2].toLowerCase(Locale.ROOT), f[3]));
+                String pkg = f.length == 5 && !f[4].equals("-") ? f[4] : "";
+                items.add(new Item(f[0], size, f[2].toLowerCase(Locale.ROOT), f[3], pkg));
             } catch (NumberFormatException e) {
                 throw new IOException("unexpected line from fwprep: " + line);
             }
@@ -260,5 +271,114 @@ final class SileoDownload {
                 }
             };
         };
+    }
+
+    /**
+     * The archive of one package of the downloads, to install into a root that already exists
+     * ({@code fwprep sileo pkg}). Unlike {@link #archive}, the download need not be marked ready:
+     * a package fetched on its own into a root the user already has never made the whole
+     * bootstrap ready. Its {@code close} fails for a package fwprep cannot write.
+     */
+    static SileoBootstrap.Archive packageArchive(File fwprep, File dir, String pkg) {
+        File log = new File(dir, "fwprep-pkg.log");
+        return () -> {
+            Process p = new ProcessBuilder(fwprep.getPath(), "sileo", "pkg", dir.getPath(), pkg)
+                    .redirectError(log).start();
+            return new FilterInputStream(p.getInputStream()) {
+                @Override public void close() throws IOException {
+                    super.close();
+                    try {
+                        if (p.waitFor() != 0) throw new IOException("fwprep sileo pkg failed (" + log + ")");
+                    } catch (InterruptedException e) {
+                        p.destroyForcibly();
+                        Thread.currentThread().interrupt();
+                        throw new InterruptedIOException();
+                    }
+                }
+            };
+        };
+    }
+
+    /**
+     * The packages fwprep's listing names (the items with a package name of their own), and the
+     * items of a single package. The bootstrap is the item that has no package name.
+     */
+    static List<Item> packageItems(List<Item> items, String pkg) {
+        List<Item> out = new ArrayList<>();
+        for (Item it : items) if (pkg.equals(it.pkg)) out.add(it);
+        return out;
+    }
+
+    /** Every package the listing names, in order. */
+    static List<String> packageNames(List<Item> items) {
+        List<String> out = new ArrayList<>();
+        for (Item it : items) {
+            if (!it.pkg.isEmpty() && !out.contains(it.pkg)) out.add(it.pkg);
+        }
+        return out;
+    }
+
+    /**
+     * Whether every file of a package is in {@code dir} whole, by the listing's size and SHA-256.
+     * No network: what the boot path asks before installing a package it has.
+     */
+    static boolean packageReady(File dir, List<Item> items, String pkg) {
+        List<Item> one = packageItems(items, pkg);
+        if (one.isEmpty()) return false;
+        for (Item it : one) {
+            File f = new File(dir, it.name);
+            if (!f.isFile() || f.length() != it.size) return false;
+            try (InputStream in = Files.newInputStream(f.toPath())) {
+                byte[] buf = new byte[65536];
+                if (!it.sha256.equals(sha256(in, null, it.size, buf, new AtomicBoolean(), null, 0, 0))) {
+                    return false;
+                }
+            } catch (IOException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Fetches one package's file into {@code dir} if it is not already there whole, without
+     * requiring the whole bootstrap: the files are checked against the listing's size and
+     * SHA-256, the same way {@link #fetch} checks them.
+     */
+    static void fetchPackage(List<Item> items, String pkg, File dir, Fetcher fetcher,
+            Progress progress, AtomicBoolean cancelled) throws IOException {
+        List<Item> one = packageItems(items, pkg);
+        if (one.isEmpty()) throw new IOException("no file for package " + pkg);
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        long total = 0, done = 0;
+        for (Item it : one) total += it.size;
+        byte[] buf = new byte[65536];
+        for (Item it : one) {
+            File file = new File(dir, it.name);
+            if (file.isFile() && file.length() == it.size) {
+                try (InputStream in = Files.newInputStream(file.toPath())) {
+                    if (it.sha256.equals(sha256(in, null, it.size, buf, cancelled, null, 0, 0))) {
+                        done += it.size;
+                        progress.at(done, total);
+                        continue;
+                    }
+                }
+            }
+            File part = new File(dir, it.name + ".part");
+            Files.deleteIfExists(part.toPath());
+            try (InputStream in = fetcher.open(it.url);
+                 OutputStream out = Files.newOutputStream(part.toPath(),
+                         StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                String got = sha256(in, out, it.size, buf, cancelled, progress, done, total);
+                if (!it.sha256.equals(got)) {
+                    throw new IOException(it.name + " is not the expected file (SHA-256 differs)");
+                }
+            } catch (IOException | RuntimeException e) {
+                Files.deleteIfExists(part.toPath());
+                throw e;
+            }
+            Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            done += it.size;
+        }
     }
 }

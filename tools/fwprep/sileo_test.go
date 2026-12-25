@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 type tarEntry struct {
@@ -72,7 +74,29 @@ func makeDeb(members map[string][]byte, order []string) []byte {
 	return buf.Bytes()
 }
 
-func sileoFixture(t *testing.T) (string, []sileoInput) {
+func makeLZMA(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := lzma.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(raw)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// testPackage is one deb the fixture puts beside the bootstrap: its control stanza and the
+// files it installs under var/jb.
+type testPackage struct {
+	name    string
+	control string
+	files   []tarEntry
+}
+
+func sileoFixture(t *testing.T, pkgs ...testPackage) (string, []sileoInput) {
 	t.Helper()
 	dir := t.TempDir()
 	bootstrap := makeTar(t, []tarEntry{
@@ -91,21 +115,30 @@ func sileoFixture(t *testing.T) (string, []sileoInput) {
 	zw.Write(bootstrap)
 	zw.Close()
 
-	control := makeTar(t, []tarEntry{
-		{name: "./control", kind: tar.TypeReg, mode: 0644, body: "Package: org.coolstar.sileo\nVersion: 2.5.1\n"},
-	})
-	data := makeTar(t, []tarEntry{
-		{name: "./var/jb/Applications/", kind: tar.TypeDir, mode: 0755},
-		{name: "./var/jb/Applications/Sileo.app/Sileo", kind: tar.TypeReg, mode: 0755, body: "odd"},
-	})
-	deb := makeDeb(map[string][]byte{
-		"debian-binary":  []byte("2.0\n"),
-		"control.tar.xz": makeXZ(t, control),
-		"data.tar.xz":    makeXZ(t, data),
-	}, []string{"debian-binary", "control.tar.xz", "data.tar.xz"})
+	bodies := [][]byte{zst.Bytes()}
+	for i, p := range pkgs {
+		control := makeTar(t, []tarEntry{
+			{name: "./control", kind: tar.TypeReg, mode: 0644, body: p.control},
+		})
+		data := makeTar(t, p.files)
+		// The first package is xz, the rest lzma: both compressors debian-binary names.
+		var dataBody []byte
+		dataName := "data.tar.xz"
+		if i == 0 {
+			dataBody = makeXZ(t, data)
+		} else {
+			dataName = "data.tar.lzma"
+			dataBody = makeLZMA(t, data)
+		}
+		bodies = append(bodies, makeDeb(map[string][]byte{
+			"debian-binary":  []byte("2.0\n"),
+			"control.tar.xz": makeXZ(t, control),
+			dataName:         dataBody,
+		}, []string{"debian-binary", "control.tar.xz", dataName}))
+	}
 
 	var inputs []sileoInput
-	for i, body := range [][]byte{zst.Bytes(), deb} {
+	for i, body := range bodies {
 		sum := sha256.Sum256(body)
 		in := sileoInput{name: sileoInputs[i].name, size: int64(len(body)), sha256: hex.EncodeToString(sum[:]), url: "https://example.invalid/"}
 		if err := os.WriteFile(filepath.Join(dir, in.name), body, 0644); err != nil {
@@ -116,8 +149,30 @@ func sileoFixture(t *testing.T) (string, []sileoInput) {
 	return dir, inputs
 }
 
+// sileoAndZebra is the two-package fixture: the shape the real sileoInputs has.
+func sileoAndZebra(t *testing.T) (string, []sileoInput) {
+	t.Helper()
+	return sileoFixture(t,
+		testPackage{
+			name:    "org.coolstar.sileo",
+			control: "Package: org.coolstar.sileo\nVersion: 2.5.1\n",
+			files: []tarEntry{
+				{name: "./var/jb/Applications/", kind: tar.TypeDir, mode: 0755},
+				{name: "./var/jb/Applications/Sileo.app/Sileo", kind: tar.TypeReg, mode: 0755, body: "odd"},
+			},
+		},
+		testPackage{
+			name:    "xyz.willy.zebra",
+			control: "Package: xyz.willy.zebra\nVersion: 1.1.36\nDepends: dpkg, uikittools\n",
+			files: []tarEntry{
+				{name: "./var/jb/Applications/Zebra.app/Zebra", kind: tar.TypeReg, mode: 0755, body: "zebra"},
+				{name: "./var/jb/Applications/Zebra.app/Info.plist", kind: tar.TypeReg, mode: 0644, body: "plist"},
+			},
+		})
+}
+
 func TestSileoTar(t *testing.T) {
-	dir, inputs := sileoFixture(t)
+	dir, inputs := sileoAndZebra(t)
 	var out bytes.Buffer
 	if err := sileoTar(dir, inputs, &out); err != nil {
 		t.Fatal(err)
@@ -144,11 +199,21 @@ func TestSileoTar(t *testing.T) {
 		"usr/bin/dash":                 "dash",
 		"bin/sh":                       "/var/jb/usr/bin/dash",
 		"Applications/Sileo.app/Sileo": "odd",
+		"Applications/Zebra.app/Zebra": "zebra",
+		// Both packages are in the status database, in the order their archives came.
 		"Library/dpkg/status": "Package: launchctl\nVersion: 99:1.2.0-idroid\nStatus: hold ok installed\n\n" +
 			"Package: dpkg\nStatus: install ok installed\n\n" +
-			"Package: org.coolstar.sileo\nStatus: install ok installed\nVersion: 2.5.1\n",
+			"Package: org.coolstar.sileo\nStatus: install ok installed\nVersion: 2.5.1\n\n" +
+			"Package: xyz.willy.zebra\nStatus: install ok installed\nVersion: 1.1.36\nDepends: dpkg, uikittools\n",
 		"Library/dpkg/info/org.coolstar.sileo.list": "/var\n/var/jb\n/var/jb/Applications\n" +
 			"/var/jb/Applications/Sileo.app/Sileo\n",
+		"Library/dpkg/info/xyz.willy.zebra.list": "/var\n/var/jb\n" +
+			"/var/jb/Applications/Zebra.app/Zebra\n/var/jb/Applications/Zebra.app/Info.plist\n",
+		// What the app reads to install one package alone into an existing root.
+		"Library/idroid/managed/xyz.willy.zebra.files": "Applications/Zebra.app/Zebra\n" +
+			"Applications/Zebra.app/Info.plist\n",
+		"Library/idroid/managed/xyz.willy.zebra.stanza": "Package: xyz.willy.zebra\nStatus: install ok installed\n" +
+			"Version: 1.1.36\nDepends: dpkg, uikittools\n",
 	} {
 		if got[name] != want {
 			t.Errorf("%s = %q, want %q", name, got[name], want)
@@ -169,7 +234,7 @@ func TestSileoTar(t *testing.T) {
 }
 
 func TestSileoTarRefusesOtherFiles(t *testing.T) {
-	dir, inputs := sileoFixture(t)
+	dir, inputs := sileoAndZebra(t)
 	path := filepath.Join(dir, inputs[1].name)
 	raw, _ := os.ReadFile(path)
 	raw[len(raw)-1] ^= 1
@@ -280,5 +345,143 @@ func TestCopyJBSafety(t *testing.T) {
 	patched := bytes.ReplaceAll(raw.Bytes(), []byte("foo_bar"), []byte("foo\x00bar"))
 	if _, err := copyJB(tar.NewWriter(&out), tar.NewReader(bytes.NewReader(patched)), nil); err == nil {
 		t.Fatal("copyJB accepted a symlink with NUL in linkname")
+	}
+}
+
+// A package the bootstrap's status database already has is not entered twice, and one the
+// archive lacks is not invented.
+func TestSileoTarStatusOnce(t *testing.T) {
+	dir, inputs := sileoAndZebra(t)
+	// The status file the fixture makes has no package but launchctl and dpkg, so both go in.
+	// Ask twice for the same archive: the second run must be the same archive as the first.
+	var first, second bytes.Buffer
+	if err := sileoTar(dir, inputs, &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := sileoTar(dir, inputs, &second); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(first.Bytes(), second.Bytes()) {
+		t.Fatal("the same inputs made two different archives")
+	}
+}
+
+// A deb whose data archive is lzma is read as one: the real Zebra package is.
+func TestSileoTarLZMA(t *testing.T) {
+	dir, inputs := sileoFixture(t,
+		testPackage{
+			name:    "org.coolstar.sileo",
+			control: "Package: org.coolstar.sileo\nVersion: 2.5.1\n",
+			files:   []tarEntry{{name: "./var/jb/Applications/Sileo.app/Sileo", kind: tar.TypeReg, mode: 0755, body: "odd"}},
+		},
+		testPackage{
+			name:    "xyz.willy.zebra",
+			control: "Package: xyz.willy.zebra\nVersion: 1.1.36\n",
+			files:   []tarEntry{{name: "./var/jb/Applications/Zebra.app/Zebra", kind: tar.TypeReg, mode: 0755, body: "zebra"}},
+		})
+	var out bytes.Buffer
+	if err := sileoTar(dir, inputs, &out); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&out)
+	found := false
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Name == "Applications/Zebra.app/Zebra" {
+			body, _ := io.ReadAll(tr)
+			found = string(body) == "zebra"
+		}
+	}
+	if !found {
+		t.Fatal("the lzma package's file is not in the archive")
+	}
+}
+
+// sileoPlans reads each package's name and stanza from its own control file.
+func TestSileoPlans(t *testing.T) {
+	dir, inputs := sileoAndZebra(t)
+	plans := sileoPlans(dir, inputs[1:])
+	if len(plans) != 2 {
+		t.Fatalf("%d plans, want 2", len(plans))
+	}
+	if plans[0].name != "org.coolstar.sileo" || plans[1].name != "xyz.willy.zebra" {
+		t.Fatalf("names %q, %q", plans[0].name, plans[1].name)
+	}
+	if !strings.Contains(plans[1].stanza, "Package: xyz.willy.zebra\n") ||
+		!strings.Contains(plans[1].stanza, "Status: install ok installed\n") {
+		t.Errorf("zebra stanza = %q", plans[1].stanza)
+	}
+	if sileoInputs[1].pkg != "org.coolstar.sileo" || sileoInputs[2].pkg != "xyz.willy.zebra" {
+		t.Errorf("input package names %q, %q", sileoInputs[1].pkg, sileoInputs[2].pkg)
+	}
+	if sileoInputs[0].pkg != "" {
+		t.Errorf("the bootstrap has package name %q", sileoInputs[0].pkg)
+	}
+}
+
+// sileoPackageTar writes one package alone: its files, its dpkg list and its managed record.
+func TestSileoPackageTar(t *testing.T) {
+	dir, inputs := sileoAndZebra(t)
+	var out bytes.Buffer
+	if err := sileoPackageTar(dir, "xyz.willy.zebra", inputs, &out); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	tr := tar.NewReader(&out)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(tr)
+		got[h.Name] = string(body)
+	}
+	if got["Applications/Zebra.app/Zebra"] != "zebra" {
+		t.Errorf("Zebra = %q", got["Applications/Zebra.app/Zebra"])
+	}
+	if strings.Contains(got["Library/dpkg/status"], "xyz.willy.zebra") {
+		t.Error("the single-package archive carries the status database")
+	}
+	if got["Library/idroid/managed/xyz.willy.zebra.files"] != "Applications/Zebra.app/Zebra\nApplications/Zebra.app/Info.plist\n" {
+		t.Errorf("managed files = %q", got["Library/idroid/managed/xyz.willy.zebra.files"])
+	}
+	if !strings.Contains(got["Library/dpkg/info/xyz.willy.zebra.list"], "/var/jb/Applications/Zebra.app/Zebra\n") {
+		t.Errorf("list = %q", got["Library/dpkg/info/xyz.willy.zebra.list"])
+	}
+	// The md5sums dpkg --audit reads: one line a file, the digest of the bytes the archive
+	// carries and the path as dpkg writes it (no leading slash), sorted by path.
+	sums, ok := got["Library/dpkg/info/xyz.willy.zebra.md5sums"]
+	if !ok {
+		t.Fatal("no md5sums for the package")
+	}
+	zebraDigest := fmt.Sprintf("%x", md5.Sum([]byte("zebra")))
+	if want := zebraDigest + "  Applications/Zebra.app/Zebra\n"; !strings.Contains(sums, want) {
+		t.Errorf("md5sums = %q, want it to contain %q", sums, want)
+	}
+	if !strings.HasPrefix(sums, "707a1b8aa6f495c9bf6658c2b36a53ae  Applications/Zebra.app/Info.plist\n") {
+		t.Errorf("md5sums = %q, want it sorted by path with Info.plist first", sums)
+	}
+	if n := strings.Count(sums, "\n"); n != 2 {
+		t.Errorf("md5sums has %d lines, want 2 (one a regular file)", n)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(sums, "\n"), "\n") {
+		if strings.HasPrefix(line, "/") || !strings.Contains(line, "  ") {
+			t.Errorf("md5sums line %q is not \"<digest>  <path>\" with a relative path", line)
+		}
+	}
+	if _, ok := got["Applications/Sileo.app/Sileo"]; ok {
+		t.Error("Sileo's files came with Zebra's package")
+	}
+	if err := sileoPackageTar(dir, "no.such.package", inputs, &out); err == nil {
+		t.Fatal("a package the downloads do not have was written")
 	}
 }

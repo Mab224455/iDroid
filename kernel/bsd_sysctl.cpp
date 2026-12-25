@@ -162,6 +162,13 @@ const Entry kEntries[] = {
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
     {"kern.hostid", {1, 11}, [] { return i32(0); }},
     {"kern.clockrate", {1, 12}, [] { return Value{T::kOpaque, nullptr, 0, &kClockInfo, sizeof kClockInfo}; }},
+    // The POSIX limits sysconf(3) reads. Without kern.ngroups, sysconf(_SC_NGROUPS_MAX)
+    // answers -1 and a caller that sizes a group list from it (apt's pkgDPkgPM, when it
+    // drops privileges for a maintainer script) throws std::bad_alloc instead.
+    {"kern.posix1version", {1, 17}, [] { return i32(200112); }},
+    {"kern.ngroups", {1, 18}, [] { return i32(16); }},
+    {"kern.job_control", {1, 19}, [] { return i32(1); }},
+    {"kern.saved_ids", {1, 20}, [] { return i32(1); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},

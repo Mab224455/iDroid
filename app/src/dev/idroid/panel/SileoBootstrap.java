@@ -99,6 +99,82 @@ final class SileoBootstrap {
         if (!initialized) Files.delete(pending(root).toPath());
     }
 
+    /**
+     * Installs one package of the downloaded archive into a root that already exists, for a
+     * package the root has never had: a newer iDroid adds one (Zebra) to a bootstrap the user
+     * installed before it was there. {@code archive} is the package alone ({@code fwprep sileo
+     * pkg}), which carries its files, its dpkg file list and its managed record. A package the
+     * status database already has is left alone, as is one this root has already installed
+     * once: a user who removes it keeps it removed. Returns whether the package was installed.
+     */
+    static boolean installManaged(String pkg, Archive archive, File root, ModeSetter modes)
+            throws IOException {
+        if (pkg == null || pkg.isEmpty() || archive == null) return false;
+        File jb = new File(root, "private/var/jb");
+        if (!isInstalled(root)) return false;
+        File status = new File(jb, "Library/dpkg/status");
+        if (!status.isFile()) return false;
+        // Already in dpkg's database, or installed by an earlier boot: not again.
+        if (statusHasPackage(status, pkg)) return false;
+        if (markedManaged(root, pkg)) return false;
+
+        try (InputStream in = new BufferedInputStream(archive.open(), 65536)) {
+            extractTar(in, jb, modes);
+            byte[] tail = new byte[8192];
+            while (in.read(tail) != -1) { }
+        }
+        // Its stanza goes into dpkg's database, as dpkg would have left it, and the marker
+        // says this root has had the package: a later boot does not put it back.
+        String stanza = readText(new File(jb, "Library/idroid/managed/" + pkg + ".stanza"));
+        if (stanza == null || stanza.isEmpty()) return false;
+        appendStanza(status, stanza.trim());
+        markManaged(root, pkg, modes);
+        return true;
+    }
+
+    /**
+     * Records that this root has had a managed package, so a later boot does not put it back
+     * after the user removes it. Written when the package is installed and when a fresh
+     * archive already brought it (the archive carries every managed package).
+     */
+    static void markManaged(File root, String pkg, ModeSetter modes) throws IOException {
+        File done = new File(root, "private/var/jb/Library/idroid/managed/" + pkg + ".installed");
+        if (done.isFile()) return;
+        File dir = done.getParentFile();
+        if (!dir.isDirectory() && !dir.mkdirs()) return;
+        if (done.createNewFile()) modes.setMode(done, 0644, false);
+    }
+
+    /** Whether this root has had a managed package before (see {@link #markManaged}). */
+    static boolean markedManaged(File root, String pkg) {
+        return new File(root, "private/var/jb/Library/idroid/managed/" + pkg + ".installed").isFile();
+    }
+
+    /** Whether dpkg's status database has a package of this name. */
+    static boolean statusHasPackage(File status, String pkg) throws IOException {
+        String raw = new String(readAll(status), StandardCharsets.UTF_8);
+        return raw.startsWith("Package: " + pkg + "\n") || raw.contains("\nPackage: " + pkg + "\n");
+    }
+
+    /** Appends a control stanza to dpkg's status database, a blank line between stanzas. */
+    static void appendStanza(File status, String stanza) throws IOException {
+        String raw = new String(readAll(status), StandardCharsets.UTF_8);
+        String trimmed = raw.endsWith("\n") ? raw : raw + "\n";
+        String out = trimmed + "\n" + stanza + "\n";
+        File tmp = new File(status.getPath() + ".new");
+        try (OutputStream o = new FileOutputStream(tmp)) {
+            o.write(out.getBytes(StandardCharsets.UTF_8));
+        }
+        if (!tmp.renameTo(status)) {
+            Files.move(tmp.toPath(), status.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static String readText(File f) throws IOException {
+        if (!f.isFile()) return null;
+        return new String(readAll(f), StandardCharsets.UTF_8);
+    }
+
     static void refreshManagedRuntime(File root, File jb, ModeSetter modes) throws IOException {
         if (!jb.isDirectory()) return;
         String[] rootOwnedDirs = {
@@ -276,6 +352,57 @@ final class SileoBootstrap {
             if (!tmp.renameTo(statusFile)) {
                 Files.move(tmp.toPath(), statusFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
+        }
+
+        // dpkg warns "files list file for package 'X' missing; assuming package has no files
+        // currently installed" (and `dpkg --audit` lists it) for a package of the status
+        // database with no .list in Library/dpkg/info, and lists one with no .md5sums as
+        // needing a reinstall. The virtual packages own no files, so their list is the one dpkg
+        // writes for a package that owns none ("/.\n", as the bootstrap's own firmware.list
+        // has) and their md5sums list is empty. Only a package that owns nothing is repaired:
+        // a package with real files and no md5sums is left as it is, so that its warning still
+        // says what is wrong instead of being written over.
+        File info = new File(statusFile.getParentFile(), "info");
+        if (info.isDirectory()) {
+            for (String[] pkg : pkgs) {
+                File list = new File(info, pkg[0] + ".list");
+                if (!list.isFile()) writeSmallFile(list, "/.\n");
+                File md5 = new File(info, pkg[0] + ".md5sums");
+                if (!md5.isFile()) writeSmallFile(md5, "");
+            }
+            File[] lists = info.listFiles();
+            if (lists != null) {
+                for (File list : lists) {
+                    String name = list.getName();
+                    if (!name.endsWith(".list")) continue;
+                    String pkgName = name.substring(0, name.length() - ".list".length());
+                    File md5 = new File(info, pkgName + ".md5sums");
+                    if (md5.isFile() || !ownsNoFiles(list)) continue;
+                    writeSmallFile(md5, "");
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether a package's file list says it owns no files: dpkg writes {@code "/.\n"} for a
+     * package that installs nothing (a virtual package), and an empty list means the same.
+     */
+    private static boolean ownsNoFiles(File list) {
+        try {
+            String body = new String(readAll(list), StandardCharsets.UTF_8).trim();
+            return body.isEmpty() || body.equals("/.");
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static void writeSmallFile(File f, String body) {
+        try (OutputStream out = new FileOutputStream(f)) {
+            out.write(body.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            // The list is a repair, not the install: a file that cannot be written leaves the
+            // package as it was, with dpkg's warning, rather than failing the boot.
         }
     }
 

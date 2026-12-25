@@ -61,6 +61,25 @@ ThreadHost* self_thread() {
   alignas(ThreadHost) static uint8_t block[sizeof(ThreadHost)];
   return guest_thread ? reinterpret_cast<ThreadHost*>(block) : nullptr;
 }
+// What the sysctl table's entries read when test_posix_sysctls walks it: the ones no test
+// here exercises answer as a quiet, non-Mac guest with no boot volume.
+char g_exe_path[1024];
+void logf(const char*, ...) {}
+namespace identity {
+static Identity id{};
+const Identity& get() { return id; }
+bool ios() { return true; }
+}  // namespace identity
+namespace loader {
+uint32_t g_platform = 2;
+}
+namespace iokit {
+const char* boot_volume_uuid() { return ""; }
+}
+namespace proc {
+bool g_sileo_enabled = false;
+MemoryPressure memory_pressure() { return MemoryPressure{0, false}; }
+}  // namespace proc
 }  // namespace idroid
 
 namespace {
@@ -238,6 +257,36 @@ static void test_boot_time() {
         "boot session initialization preserves the original timestamp");
 }
 
+// The POSIX limits sysconf(3) reads. apt sizes a group list from sysconf(_SC_NGROUPS_MAX)
+// and throws std::bad_alloc when it answers -1, so kern.ngroups must be there (XNU's OID 18).
+static void test_posix_sysctls() {
+  using namespace idroid::trap;
+  struct { const char* name; int oid; int value; } want[] = {
+      {"kern.posix1version", 17, 200112},
+      {"kern.ngroups", 18, 16},
+      {"kern.job_control", 19, 1},
+      {"kern.saved_ids", 20, 1},
+  };
+  for (const auto& w : want) {
+    const int name_len = static_cast<int>(strlen(w.name));
+    const Entry* e = by_name(w.name, static_cast<size_t>(name_len));
+    if (!e) {
+      check(false, w.name);
+      continue;
+    }
+    check(e->oid[0] == 1 && e->oid[1] == w.oid, w.name);
+    const Value v = e->get();
+    check(v.type == T::kI32 && v.i == w.value, w.name);
+    // The OID resolves back to the same entry, as sysctl(2) by number does.
+    int mib[2] = {1, w.oid};
+    const Entry* by = by_oid(mib, 2);
+    check(by == e, w.name);
+  }
+  // sysconf(_SC_NGROUPS_MAX) reads this one: it must never be -1.
+  const Entry* ng = by_name("kern.ngroups", strlen("kern.ngroups"));
+  check(ng && ng->get().i > 0, "kern.ngroups is positive");
+}
+
 // As kernel/signals.cpp: what the guest's own access would have had made ready is made ready
 // (here one page, once), and any other fault in the copy ends it.
 static uint8_t* g_late_page;
@@ -379,6 +428,7 @@ int main() {
   sigaction(SIGBUS, &sa, nullptr);
   test_boot_time();
   test_hw_optional_features();
+  test_posix_sysctls();
   auto make_copy_in = [](GuestMem* m) {
     return [m](void* dst, uint64_t src, size_t n) -> bool {
       if (m->fail_copy_in || src != kLenAddr || n != sizeof(uint64_t)) return false;

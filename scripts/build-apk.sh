@@ -271,6 +271,17 @@ else
   echo "build-apk.sh: no build/guest-installer/idroid-mac-input"
 fi
 (cd "$O" && zip -q -r base.apk assets/daemons-mac)
+# The Dopamine compatibility shim (guest/dopamine, scripts/build-dopamine.sh): the dylibs and
+# jbctl GuestFiles puts under /var/jb when the package setting is on.
+if [ -f build/dopamine/libjailbreak.dylib ] && [ -f build/dopamine/libroot.dylib ] &&
+   [ -f build/dopamine/jbctl ]; then
+  mkdir -p "$O/assets/dopamine/lib" "$O/assets/dopamine/bin"
+  cp build/dopamine/libjailbreak.dylib build/dopamine/libroot.dylib "$O/assets/dopamine/lib/"
+  cp build/dopamine/jbctl "$O/assets/dopamine/bin/"
+  (cd "$O" && zip -q -r base.apk assets/dopamine)
+else
+  echo "build-apk.sh: no build/dopamine: run scripts/build-dopamine.sh for the Dopamine shim"
+fi
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"
   cp -R build/guest-installer/share/Payload "$O/assets/share/"

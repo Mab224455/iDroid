@@ -90,6 +90,14 @@ public final class SileoBootstrapTest {
                     ("Package: launchctl\nStatus: install ok installed\nVersion: 1.0\n"
                      + "Package: dpkg\nStatus: install ok installed\nVersion: 1.22.0")
                             .getBytes(StandardCharsets.UTF_8));
+            // A package that owns no files: `dpkg --audit` wants a .md5sums beside it, and an
+            // empty one is what dpkg writes for a package that installs nothing.
+            writeTarEntry(gz, "Library/dpkg/info/gsc.wifi.list", 0644, (byte) '0', null,
+                    "/.\n".getBytes(StandardCharsets.UTF_8));
+            // A package that owns real files and has no .md5sums: repair must leave it alone,
+            // or its warning would be written over instead of saying what is missing.
+            writeTarEntry(gz, "Library/dpkg/info/org.coolstar.sileo.list", 0644, (byte) '0', null,
+                    "/var\n/var/jb\n/var/jb/Applications/Sileo.app/Sileo\n".getBytes(StandardCharsets.UTF_8));
             writeTarEntry(gz, "Applications/Sileo.app/Sileo", 0755, (byte) '0', null,
                     "sileo-main".getBytes(StandardCharsets.UTF_8));
             writeTarEntry(gz, "../escape.txt", 0644, (byte) '0', null,
@@ -429,6 +437,22 @@ public final class SileoBootstrapTest {
                     "missing blank line between launchctl and dpkg repaired");
             check(status.contains("\n\nPackage: libkrw0-plugin\n"),
                     "virtual package stanzas blank-line separated");
+            // The dpkg info repair: the five known virtual packages get a list and md5sums, a
+            // virtual package already in the database (gsc.wifi) gets an empty md5sums, and a
+            // package that owns real files (org.coolstar.sileo) is left without one.
+            File info = new File(jb, "Library/dpkg/info");
+            check(new File(info, "libkrw0-plugin.list").isFile(),
+                    "virtual package gets a file list");
+            check("/.\n".equals(new String(SileoBootstrap.readAll(new File(info, "libkrw0-plugin.list")),
+                    StandardCharsets.UTF_8)), "the list says the package owns nothing");
+            check(new File(info, "libkrw0-plugin.md5sums").isFile(),
+                    "virtual package gets md5sums");
+            check(new File(info, "gsc.wifi.md5sums").isFile(),
+                    "a virtual package already in the database gets md5sums too");
+            check(0 == new File(info, "gsc.wifi.md5sums").length(),
+                    "a package that owns nothing has an empty md5sums");
+            check(!new File(info, "org.coolstar.sileo.md5sums").exists(),
+                    "a package that owns files is left without md5sums, not given an empty one");
             check("pkgclient-v1".equals(new String(
                     SileoBootstrap.readAll(new File(jb, "Applications/Sileo.app/giveMeRoot")),
                     StandardCharsets.UTF_8)), "giveMeRoot staged");
@@ -561,8 +585,109 @@ public final class SileoBootstrapTest {
                     && Files.isSameFile(replaced, new File(linkDest, "realdir/item.txt").toPath()),
                     "hardlink replaces a symlink leaf pointing to target without deleting target");
 
+            // 6. A package added to a root that already exists (Zebra, on a bootstrap installed
+            //    before it was there): installed once, recorded in dpkg's database, and never
+            //    put back after the user removes it.
+            File managedRoot = tmp.resolve("managed-root").toFile();
+            check(managedRoot.mkdirs(), "create managed root");
+            SileoBootstrap.installOrRefresh(apk1, managedRoot, true);
+            File mjb = new File(managedRoot, "private/var/jb");
+            File mstatus = new File(mjb, "Library/dpkg/status");
+            check(mstatus.isFile(), "bootstrap made a status database");
+            byte[] zebraTar = buildManagedTar();
+            // Not installed while the bootstrap is not there yet.
+            check(!SileoBootstrap.installManaged("xyz.willy.zebra", archive(zebraTar),
+                    tmp.resolve("no-root").toFile(), SileoBootstrap::setPosixMode),
+                    "managed package refused without a bootstrap");
+            check(SileoBootstrap.installManaged("xyz.willy.zebra", archive(zebraTar), managedRoot,
+                    SileoBootstrap::setPosixMode), "managed package installed");
+            check(new File(mjb, "Applications/Zebra.app/Zebra").isFile(), "Zebra's binary is there");
+            check(new File(mjb, "Library/dpkg/info/xyz.willy.zebra.list").isFile(),
+                    "Zebra's dpkg file list is there");
+            String statusAfter = new String(SileoBootstrap.readAll(mstatus), StandardCharsets.UTF_8);
+            check(statusAfter.contains("\nPackage: xyz.willy.zebra\nStatus: install ok installed\n"),
+                    "Zebra entered in dpkg's status database");
+            check(statusAfter.contains("Package: launchctl\nStatus: hold ok installed\n"),
+                    "launchctl is still held after the package's stanza was added");
+            check(SileoBootstrap.statusHasPackage(mstatus, "xyz.willy.zebra"),
+                    "statusHasPackage sees the package");
+            check(!SileoBootstrap.statusHasPackage(mstatus, "no.such.package"),
+                    "statusHasPackage does not invent one");
+            // A second boot does not install it again, and its stanza is not duplicated.
+            check(!SileoBootstrap.installManaged("xyz.willy.zebra", archive(zebraTar), managedRoot,
+                    SileoBootstrap::setPosixMode), "managed package not installed twice");
+            String statusTwice = new String(SileoBootstrap.readAll(mstatus), StandardCharsets.UTF_8);
+            check(statusTwice.equals(statusAfter), "the status database did not change");
+            // A user who removes it keeps it removed: the record of having had it stays.
+            deleteTree(new File(mjb, "Applications/Zebra.app").toPath());
+            Files.write(mstatus.toPath(),
+                    statusAfter.replace("\nPackage: xyz.willy.zebra\nStatus: install ok installed\n",
+                            "\n").getBytes(StandardCharsets.UTF_8));
+            check(new File(mjb, "Library/idroid/managed/xyz.willy.zebra.installed").isFile(),
+                    "the record of having installed the package is kept");
+            check(!SileoBootstrap.installManaged("xyz.willy.zebra", archive(zebraTar), managedRoot,
+                    SileoBootstrap::setPosixMode), "a removed package is not restored");
+            check(!new File(mjb, "Applications/Zebra.app/Zebra").exists(),
+                    "the removed package's files stay gone");
+
+            // A package the archive of a fresh install brought is in the database already:
+            // recording it is what keeps a later removal from being undone.
+            File freshRoot = tmp.resolve("fresh-root").toFile();
+            check(freshRoot.mkdirs(), "create a root for the archive's own packages");
+            SileoBootstrap.installOrRefresh(apk1, freshRoot, true);
+            File fstatus = new File(freshRoot, "private/var/jb/Library/dpkg/status");
+            check(SileoBootstrap.statusHasPackage(fstatus, "dpkg"),
+                    "the bootstrap's packages are in the status database");
+            check(!SileoBootstrap.markedManaged(freshRoot, "xyz.willy.zebra"),
+                    "nothing is marked until the app records it");
+            SileoBootstrap.markManaged(freshRoot, "xyz.willy.zebra", SileoBootstrap::setPosixMode);
+            check(SileoBootstrap.markedManaged(freshRoot, "xyz.willy.zebra"),
+                    "marking a package the database already has");
+            check(new File(freshRoot, "private/var/jb/Library/idroid/managed/xyz.willy.zebra.installed").isFile(),
+                    "the marker file exists");
+            // Marking twice is harmless, and the marker is what a later boot reads.
+            SileoBootstrap.markManaged(freshRoot, "xyz.willy.zebra", SileoBootstrap::setPosixMode);
+            check(SileoBootstrap.markedManaged(freshRoot, "xyz.willy.zebra"),
+                    "marking twice keeps the marker");
+            check(!SileoBootstrap.markedManaged(freshRoot, "no.such.package"),
+                    "a package never marked is not marked");
+
+            // 6. fwprep's listing carries the package name in its fifth column.
+            java.util.List<SileoDownload.Item> items = SileoDownload.parse(
+                    "bootstrap-iphoneos-arm64.tar.zst\t20772810\t" + sha256(new byte[]{1}) +
+                            "\thttps://apt.procurs.us/x\t-\n" +
+                            "xyz.willy.zebra_1.1.36_iphoneos-arm64.deb\t3616770\t" + sha256(new byte[]{2}) +
+                            "\thttps://apt.procurs.us/y\txyz.willy.zebra\n");
+            check(items.size() == 2, "two items parsed");
+            check(items.get(0).pkg.isEmpty(), "the bootstrap has no package name");
+            check("xyz.willy.zebra".equals(items.get(1).pkg), "Zebra's package name is parsed");
+            check(items.get(1).size == 3616770L, "Zebra's size is parsed");
+            // The old four-column listing still reads: a line without the package column.
+            java.util.List<SileoDownload.Item> old = SileoDownload.parse(
+                    "bootstrap.tar.zst\t10\t" + sha256(new byte[]{3}) + "\thttps://apt.procurs.us/x\n");
+            check(old.size() == 1 && old.get(0).pkg.isEmpty(), "a four-column line still parses");
+
         } finally {
             deleteTree(tmp);
         }
+    }
+
+    /** A single-package archive as fwprep sileo pkg writes one: files, list, managed record. */
+    private static byte[] buildManagedTar() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeTarEntry(out, "Applications/Zebra.app/Zebra", 0755, (byte) '0', null,
+                "zebra-main".getBytes(StandardCharsets.UTF_8));
+        writeTarEntry(out, "Applications/Zebra.app/Info.plist", 0644, (byte) '0', null,
+                "plist".getBytes(StandardCharsets.UTF_8));
+        writeTarEntry(out, "Library/dpkg/info/xyz.willy.zebra.list", 0644, (byte) '0', null,
+                ("/var\n/var/jb\n/var/jb/Applications/Zebra.app/Zebra\n").getBytes(StandardCharsets.UTF_8));
+        writeTarEntry(out, "Library/idroid/managed/xyz.willy.zebra.files", 0644, (byte) '0', null,
+                ("Applications/Zebra.app/Zebra\nApplications/Zebra.app/Info.plist\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        writeTarEntry(out, "Library/idroid/managed/xyz.willy.zebra.stanza", 0644, (byte) '0', null,
+                ("Package: xyz.willy.zebra\nStatus: install ok installed\nVersion: 1.1.36\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        out.write(new byte[1024]);
+        return out.toByteArray();
     }
 }

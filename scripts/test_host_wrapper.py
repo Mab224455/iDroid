@@ -35,6 +35,8 @@ EXPECTED_HOST_ORDER = [
     "procstatparsetest",
     "xattrtest",
     "pkgspawntest",
+    "dopamineshimtest",
+    "pkgclientcallertest",
     "bundletest",
     "bluetoothtest",
     "bluetoothaudiotest",
