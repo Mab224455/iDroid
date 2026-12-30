@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "../../kernel/identity.h"
+#include "../../kernel/launch_services.h"
 #include "../../kernel/path.h"
 
 namespace idroid {
@@ -191,11 +192,48 @@ static int phone_tests(const std::string& dir) {
   }
 
   // Spoofing an iPhone root as an iPad keeps root-firmware phone() classification true.
-  if (!identity::configure_device_model("iPad17,3") || !identity::phone() || !identity::ios()) {
+  if (!identity::configure_device_model("iPad17,3") || !identity::phone() || identity::pad() || !identity::ios()) {
     fprintf(stderr, "FAIL root classification after iPad override\n");
     ++failures;
   }
 
+  // The mark an lsd that was ended while it loaded its database leaves: gone as the next boot
+  // begins, but not at two boots in a row, and nothing else is.
+  {
+    const std::filesystem::path base = std::filesystem::path(dir) / "ls";
+    const std::filesystem::path daemons = base / "private/var/mobile/Containers/Data/InternalDaemon";
+    const auto check = [&](const char* what, bool ok) {
+      if (!ok) ++failures;
+      (ok ? printf("ok %s\n", what) : fprintf(stderr, "FAIL %s\n", what));
+    };
+    const auto touch = [](const std::filesystem::path& p) {
+      if (FILE* f = fopen(p.c_str(), "w")) fclose(f);
+      return std::filesystem::exists(p);
+    };
+    check("no daemons' containers", launch_services::forget_interrupted_load(base.c_str()) == 0);
+    const auto lsd = daemons / "3D32" / "Library/Caches", other = daemons / "77AA" / "Library";
+    std::filesystem::create_directories(lsd);
+    std::filesystem::create_directories(other);
+    check("no mark", launch_services::forget_interrupted_load(base.c_str()) == 0);
+    const auto mark = lsd / "com.apple.LaunchServices.error";
+    const auto store = lsd / "com.apple.LaunchServices-1-v2.csstore";
+    const auto away = base / "away";
+    std::filesystem::create_directories(away);
+    std::filesystem::create_directory_symlink(away, other / "Caches");
+    check("mark made", touch(mark) && touch(store) && touch(away / "com.apple.LaunchServices.error"));
+    check("mark removed", launch_services::forget_interrupted_load(base.c_str()) == 1 &&
+                              !std::filesystem::exists(mark));
+    check("mark of the next boot kept",
+          touch(mark) && launch_services::forget_interrupted_load(base.c_str()) == 0 &&
+              std::filesystem::exists(mark));
+    check("mark after that removed", launch_services::forget_interrupted_load(base.c_str()) == 1 &&
+                                         !std::filesystem::exists(mark));
+    check("a boot without one", launch_services::forget_interrupted_load(base.c_str()) == 0);
+    check("mark after it removed",
+          touch(mark) && launch_services::forget_interrupted_load(base.c_str()) == 1);
+    check("database kept", std::filesystem::exists(store));
+    check("link not followed", std::filesystem::exists(away / "com.apple.LaunchServices.error"));
+  }
   (void)dir;
   return failures;
 }
@@ -248,9 +286,137 @@ static int pad_tests() {
 
 int main(int argc, char** argv) {
   if (argc > 1 && !strcmp(argv[1], "pad")) {
-    make_root("iPad14,1");
-    return pad_tests() ? 1 : 0;
+    std::string base = make_root("iPad14,1");
+    const std::string dir = base + "/root";
+    std::filesystem::create_directory(dir);
+    std::filesystem::rename(base + "/System", dir + "/System");
+    path::set_root(dir.c_str());
+    const std::string mgdir = dir + "/private/var/containers/Shared/SystemGroup/"
+        "systemgroup.com.apple.mobilegestaltcache/Library/Caches";
+    std::filesystem::create_directories(mgdir);
+    const std::string cache = mgdir + "/com.apple.MobileGestalt.plist";
+    auto write_cache = [&] { if (FILE* f = fopen(cache.c_str(), "w")) fclose(f); };
+    write_cache();
+    if (!identity::configure_pad_display("1620x2160@2") ||
+        !identity::sync_mobilegestalt_mode(dir.c_str(), 1620, 2160, false) ||
+        std::filesystem::exists(cache)) {
+      fprintf(stderr, "FAIL changed iPad geometry invalidates MobileGestalt cache\n");
+      ++failures;
+    }
+    write_cache();
+    if (identity::sync_mobilegestalt_mode(dir.c_str(), 1620, 2160, false) ||
+        !std::filesystem::exists(cache)) {
+      fprintf(stderr, "FAIL repeated iPad geometry preserves MobileGestalt cache\n");
+      ++failures;
+    }
+    pad_tests();
+    std::error_code error;
+    std::filesystem::remove_all(base, error);
+    return failures ? 1 : 0;
   }
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  // Verify iPad MobileGestalt cache handling in an isolated child process before loading the phone root.
+  {
+    pid_t ipad_child = fork();
+    if (ipad_child == 0) {
+      int cfails = 0;
+      char pbuf[256];
+      snprintf(pbuf, sizeof pbuf, "%s/ipadtest.XXXXXX", tmp);
+      char* pbase = mkdtemp(pbuf);
+      if (!pbase) _exit(2);
+      const std::string proot = std::string(pbase) + "/root";
+      const std::string pcaches = proot + "/System/Library/Caches/idroid";
+      const std::string mgdir =
+          proot + "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches";
+      const std::string mgcache = mgdir + "/com.apple.MobileGestalt.plist";
+      const std::string marker = std::string(pbase) + "/display-mode";
+      std::error_code ec;
+      std::filesystem::create_directories(pcaches, ec);
+      std::filesystem::create_directories(mgdir, ec);
+      if (FILE* f = fopen((pcaches + "/identity").c_str(), "w")) {
+        fputs("machine=iPad14,1\nboard=J310AP\ntarget_type=J310\n", f);
+        fclose(f);
+      }
+      auto write_cache = [&] {
+        if (FILE* f = fopen(mgcache.c_str(), "w")) {
+          fputs("cache", f);
+          fclose(f);
+        }
+      };
+      auto exists = [](const std::string& p) { return access(p.c_str(), F_OK) == 0; };
+      path::set_root(proot.c_str());
+
+      // 1. Initial unmodified iPad boot leaves cache and display_scale() untouched and writes no marker.
+      write_cache();
+      if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+          identity::display_scale() != 2 || !exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL initial unmodified iPad boot\n");
+        ++cfails;
+      }
+
+      // 2 & 3. Overridden iPad boot clears cache and writes marker; repeat boot keeps cache.
+      pid_t ov_child = fork();
+      if (ov_child == 0) {
+        int ofails = 0;
+        if (!identity::configure_device_model("iPad17,3")) ++ofails;
+        if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+            exists(mgcache) || !exists(marker)) {
+          fprintf(stderr, "FAIL overridden iPad boot cache invalidation\n");
+          ++ofails;
+        }
+        char buf[96] = {};
+        if (FILE* f = fopen(marker.c_str(), "r")) {
+          if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+          fclose(f);
+        }
+        if (!strstr(buf, "|iPad17,3|v2\n")) {
+          fprintf(stderr, "FAIL overridden iPad marker: %s\n", buf);
+          ++ofails;
+        }
+        write_cache();
+        if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+            !exists(mgcache)) {
+          fprintf(stderr, "FAIL repeated overridden iPad boot cleared cache\n");
+          ++ofails;
+        }
+        _exit(ofails ? 1 : 0);
+      }
+      int ov_status = -1;
+      if (ov_child <= 0 || waitpid(ov_child, &ov_status, 0) != ov_child ||
+          !WIFEXITED(ov_status) || WEXITSTATUS(ov_status) != 0) {
+        ++cfails;
+      }
+
+      // 4. Reverting to unmodified iPad boot clears cache and removes marker.
+      write_cache();
+      if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+          exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL revert unmodified iPad boot\n");
+        ++cfails;
+      }
+
+      // 5. Subsequent unmodified iPad boot keeps cache and writes no marker.
+      write_cache();
+      if (identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false) ||
+          !exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL subsequent unmodified iPad boot\n");
+        ++cfails;
+      }
+
+      std::filesystem::remove_all(pbase, ec);
+      _exit(cfails ? 1 : 0);
+    }
+    int ipad_status = -1;
+    if (ipad_child <= 0 || waitpid(ipad_child, &ipad_status, 0) != ipad_child ||
+        !WIFEXITED(ipad_status) || WEXITSTATUS(ipad_status) != 0) {
+      fprintf(stderr, "FAIL iPad MobileGestalt cache lifecycle test\n");
+      ++failures;
+    } else {
+      printf("ok iPad MobileGestalt cache lifecycle\n");
+    }
+  }
+
   std::string dir = make_root("iPhone15,2");
   phone_tests(dir);
 

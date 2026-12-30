@@ -40,6 +40,8 @@ void apply(const char* k, const char* v) {
   else if (!strcmp(k, "panel_width")) g_id.panel_width = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_height")) g_id.panel_height = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_ppi")) g_id.panel_ppi = static_cast<uint32_t>(atoi(v));
+  else if (!strcmp(k, "cpu_subtype")) g_id.cpu_subtype = static_cast<uint32_t>(atoi(v));
+  else if (!strcmp(k, "boot_args")) set(g_id.boot_args, sizeof g_id.boot_args, v);
 }
 
 }  // namespace
@@ -75,6 +77,7 @@ const Identity& get() {
 unsigned display_scale() {
   // A phone's firmware is @3x and an iPad's @2x (tools/fwprep/registry.go) until an override
   // (--phone-display / --pad-display) sets the scale for this boot.
+  if (vision()) return 2;
   if (g_scale) return g_scale;
   return pad() ? 2 : 3;
 }
@@ -120,9 +123,9 @@ bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, 
     fclose(f);
   }
 
-  // Ordinary iPad boots have no display-mode marker: leave their cache untouched unless an
-  // override is active or an earlier override marker must be cleared.
-  if (!phone() && !model_overridden()) {
+  // Ordinary iPad boots have no display-mode marker. A selected iPad display mode,
+  // like a model override, must invalidate the cached geometry when it changes.
+  if (!phone() && !model_overridden() && !(pad() && g_scale)) {
     if (!had_marker) return false;
     if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
       unlink(marker.c_str());
@@ -208,10 +211,11 @@ bool tv() {
   return strncmp(g_root_machine, "AppleTV", 7) == 0 || homeview();
 }
 bool watch() { get(); return strncmp(g_root_machine, "Watch", 5) == 0; }
+bool vision() { get(); return strcmp(g_root_machine, "RealityDevice14,1") == 0; }
 bool mac() { get(); return strncmp(g_root_machine, "Mac", 3) == 0; }
 
 bool ios() { return phone() || pad(); }
 
-bool pad() { return strncmp(get().machine, "iPad", 4) == 0; }
+bool pad() { get(); return strncmp(g_root_machine, "iPad", 4) == 0; }
 
 }  // namespace idroid::identity

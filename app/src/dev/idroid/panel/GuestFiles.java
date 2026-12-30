@@ -46,26 +46,39 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
+    // The visionOS compositor and input driver depend on a matching shared
+    // cache and registry. Complete both checks before starting the GPU.
+    static boolean prepareVision(Context c, File root) {
+        if (!daemonJobs(c, root, false, null, null) || !registry(c, root)) return false;
+        shallowFramebuffer(root);
+        timeZone(root, Device.VISION);
+        return true;
+    }
+
+    static void install(Context c, File root, boolean enableCamera, boolean enablePackages,
             boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            appCryptex(c, root, device);
             daemonJobs(c, root, false, null, null);
             timeZone(root, device);
             registry(c, root);
             return;
         }
-        if (device.tvos()) {
+        if (device == Device.TV) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            if (device == Device.TV) {
-                tvAudio(c, root);
-                tvInstaller(c, root);
-            }
+            copyCached(c, "assets/daemons-tv/", new File(root, "usr/libexec"));
+            deleteRetiredDaemons(root, "idroid-dns", "idroid-installd");
+            copyCached(c, "assets/hooks-tvos/", new File(root, "usr/lib"));
+            tvAudio(c, root);
+        } else if (device.tvos()) {
+            // Interrupted boots can otherwise send PreBoard into hardware recovery.
+            new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
         }
-        if (!device.ios()) {  // the daemons and the driver are built for iOS
+        if (!device.ios()) {  // the iOS daemons and audio driver are built for iOS
             // The watch also starts with a UTC Data volume, even alongside a local-time phone.
             timeZone(root, device);
             // fwprep's part of an update all the same: its daemon lists and the cache's code
@@ -77,6 +90,14 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        deleteRetiredDaemons(root, "idroid-installd", "idroid-dns", "idroid-location", "idroid-cellular");
+        if (device == Device.PHONE) {
+            // SpringBoard keeps previously published status bar overrides over a restart;
+            // idroid-daemon republishes fresh data when cellular is enabled, and clearing
+            // here ensures turning cellular off removes stale overrides.
+            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
+        }
+        copyCached(c, "assets/hooks-ios/", new File(root, "usr/lib"));
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         int videoEncoders = device == Device.PHONE
@@ -85,12 +106,11 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
-        if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
-        // With the launch daemons of the bootstrap's packages where that setting is on: a
-        // boot without it (off, or a safe boot) runs none of them.
-        boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
+        // Package LaunchDaemons are now managed dynamically at runtime by idroid-daemon;
+        // fwprep job still cleans up any legacy synthetic entries from older boots.
+        boolean jobsReady = daemonJobs(c, root, false,
                 device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
                 device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
         if (!jobsReady && CarPlay.enabled(c)) {
@@ -101,113 +121,6 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
-        File downloads = SileoDownload.dir(root.getParentFile());
-        try {
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            boolean hadBootstrap = SileoBootstrap.isInstalled(root);
-            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
-                    root, enableSileo, GuestFiles::setGuestMode);
-            if (enableSileo && SileoBootstrap.isInstalled(root)) {
-                // The Dopamine compatibility shim (guest/dopamine): libjailbreak.dylib and
-                // libroot.dylib answer the jbclient API for the environment iDroid has, and
-                // jbctl is its command-line front end. Only under a root that has /var/jb.
-                copyCached(c, "assets/dopamine/lib/", new File(root, "private/var/jb/usr/lib"));
-                copyCached(c, "assets/dopamine/bin/", new File(root, "private/var/jb/usr/bin"));
-                // The archive of a first install carries every managed package: its downloads
-                // are done with. On a root that already existed the downloads belong to the
-                // packages it lacks, which installManagedPackages may still be fetching.
-                if (!hadBootstrap) {
-                    SileoDownload.clear(downloads);
-                } else if (!installManagedPackages(c, fwprep, root, downloads)) {
-                    // Nothing is being fetched: the downloads are no longer needed.
-                    SileoDownload.clear(downloads);
-                }
-            } else if (SileoBootstrap.isInstalled(root)) {
-                // Off: nothing will be fetched for this root, so keep no downloads about.
-                SileoDownload.clear(downloads);
-            }
-        } catch (IOException e) {
-            Log.w(TAG, "cannot prepare rootless bootstrap", e);
-            // Not to be tried again at every boot: Settings shows it off and downloads again.
-            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
-        }
-    }
-
-    /**
-     * Installs the packages this build manages into a root that already has the bootstrap but
-     * not them: a newer iDroid adds Zebra to a bootstrap the user installed before it was
-     * there. The boot path does no network: a package whose download is not already in
-     * {@code downloads} is fetched in the background for the next boot. A package the user
-     * removed stays removed ({@link SileoBootstrap#installManaged}).
-     *
-     * @return whether a background fetch was started (the downloads must then be kept)
-     */
-    private static boolean installManagedPackages(Context c, File fwprep, File root, File downloads) {
-        java.util.List<SileoDownload.Item> items;
-        try {
-            items = SileoDownload.items(fwprep);
-        } catch (IOException e) {
-            Log.w(TAG, "cannot read the managed package list", e);
-            return false;
-        }
-        File jb = new File(root, "private/var/jb");
-        File status = new File(jb, "Library/dpkg/status");
-        java.util.List<String> missing = new java.util.ArrayList<>();
-        for (String pkg : SileoDownload.packageNames(items)) {
-            // A root that has had the package (installed by this or by the archive of a fresh
-            // install) never gets it again: a user who removes it keeps it removed.
-            if (SileoBootstrap.markedManaged(root, pkg)) continue;
-            boolean have = false;
-            if (status.isFile()) {
-                try {
-                    have = SileoBootstrap.statusHasPackage(status, pkg);
-                } catch (IOException e) {
-                    Log.w(TAG, "cannot read dpkg's status database", e);
-                    have = true;  // leave it: a database that cannot be read is not one to add to
-                }
-            }
-            if (have) {
-                // The package is already in the database: the archive of a fresh install
-                // brought it. Record that, so removing it later is not undone.
-                try {
-                    SileoBootstrap.markManaged(root, pkg, GuestFiles::setGuestMode);
-                } catch (IOException e) {
-                    Log.w(TAG, "cannot record managed package " + pkg, e);
-                }
-                continue;
-            }
-            if (!SileoDownload.packageReady(downloads, items, pkg)) {
-                missing.add(pkg);
-                continue;
-            }
-            try {
-                SileoBootstrap.installManaged(pkg, SileoDownload.packageArchive(fwprep, downloads, pkg),
-                        root, GuestFiles::setGuestMode);
-            } catch (IOException e) {
-                Log.w(TAG, "cannot install managed package " + pkg, e);
-            }
-        }
-        if (!missing.isEmpty()) {
-            fetchManagedPackages(c, items, missing, downloads);
-            return true;
-        }
-        return false;
-    }
-
-    /** Fetches the managed packages the root lacks, in the background, for the next boot. */
-    private static void fetchManagedPackages(Context c, java.util.List<SileoDownload.Item> items,
-            java.util.List<String> pkgs, File downloads) {
-        String agent = "iDroid/" + UpdateCheck.currentVersion(c);
-        new Thread(() -> {
-            for (String pkg : pkgs) {
-                try {
-                    SileoDownload.fetchPackage(items, pkg, downloads, SileoDownload.https(agent),
-                            (doneBytes, total) -> { }, new java.util.concurrent.atomic.AtomicBoolean());
-                } catch (IOException e) {
-                    Log.w(TAG, "cannot fetch managed package " + pkg, e);
-                }
-            }
-        }, "managed-package-fetch").start();
     }
 
     /**
@@ -255,12 +168,16 @@ final class GuestFiles {
     private static void appCryptex(Context c, File root, Device device) {
         String member = device.appCryptex();
         if (member == null) return;
-        File appRoot = new File(root, "private/preboot/Cryptexes/App");
+        boolean mac = device == Device.MAC;
+        String sentinel = mac
+                ? "System/Applications/Safari.app/Contents/Info.plist"
+                : "usr/libexec/AuthenticationServicesAgent";
+        File appRoot = new File(root, mac ? "System/Volumes/Preboot/Cryptexes/App" : "private/preboot/Cryptexes/App");
         File cryptexesDir = appRoot.getParentFile();
         File backfillDir = new File(cryptexesDir, ".app-backfill");
         File staging = new File(cryptexesDir, "App.new");
         File old = new File(cryptexesDir, "App.old");
-        if (new File(appRoot, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+        if (new File(appRoot, sentinel).isFile()) {
             cancelAppCryptexBackfill(root);
             FirmwareInstall.deleteTree(backfillDir);
             FirmwareInstall.deleteTree(staging);
@@ -319,7 +236,7 @@ final class GuestFiles {
                 Log.w(TAG, "App cryptex extraction timed out");
                 return;
             }
-            if (p.exitValue() != 0 || !new File(staging, "usr/libexec/AuthenticationServicesAgent").isFile()) {
+            if (p.exitValue() != 0 || !new File(staging, sentinel).isFile()) {
                 Log.w(TAG, "App cryptex extraction failed (files/fwprep-cryptex.log)");
                 if (fromBackfill && !isLowSpaceExtractionFailure(c, home, extractLog)) stagedDmg.delete();
                 return;
@@ -516,9 +433,9 @@ final class GuestFiles {
      * older one made it, from the device tree the root keeps, or, in a root installed before
      * it kept one, from the download's or by updating the existing registry in place.
      */
-    private static void registry(Context c, File root) {
+    private static boolean registry(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
+        if (!fwprep.exists()) return false;
         File tree = new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
         java.util.List<String> cmd = new java.util.ArrayList<>(
                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
@@ -530,12 +447,14 @@ final class GuestFiles {
                     .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
                     .start();
             if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+            else if (p.exitValue() == 0) return true;
+            else Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        return false;
     }
 
     /**
@@ -568,31 +487,6 @@ final class GuestFiles {
     }
 
     /**
-     * Registers the launch daemons of the packages in the root for the next boot.
-     *
-     * A package installed while iOS runs puts its job in /var/jb/Library/LaunchDaemons, and
-     * launchd reads its jobs from its cache only, at boot (fwprep job -packages,
-     * tools/fwprep/pkgjobs.go): the daemon of a package installed mid-session therefore does
-     * not start until the next boot, and this is what makes that boot know of it. Called
-     * when the dpkg database changes, so that a package installed with Sileo or the IPA
-     * installer is in the cache for the boot after it, without waiting for a boot that
-     * happened to come later.
-     *
-     * The boot path does the same for itself (see {@link #install}); this is the one that
-     * runs while the guest is up. It writes the cache only, which launchd reads at boot, so
-     * nothing in the running system changes.
-     *
-     * @return whether the cache could be written
-     */
-    static boolean registerPackageJobs(Context c) {
-        Device device = Device.current(c);
-        if (!device.ios()) return false;
-        File root = new File(Kernel.home(c), "root");
-        if (!SileoBootstrap.isInstalled(root)) return false;
-        return daemonJobs(c, root, true, null, null);
-    }
-
-    /**
      * fwprep owns the job cache, which a firmware install replaces: `fwprep job` decides what
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
@@ -609,6 +503,7 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (Device.current(c) == Device.VISION) command.add("-vision");
             if (CarPlay.enabled(c)) command.add("-carplay");
             if (Device.current(c) == Device.PHONE && Device.WATCH.installed(c))
                 command.add("-watch-companion");
@@ -636,29 +531,21 @@ final class GuestFiles {
         return false;
     }
 
-    /**
-     * Applies host owner-writable permissions while persisting restrictive guest modes (e.g. 0440
-     * read-only configuration files) in user.idroid.mode, matching kernel/darwin.cpp.
-     */
-    static void setGuestMode(File f, int mode, boolean directory) throws IOException {
-        int guestPerms = mode & 07777;
-        int hostPerms = (guestPerms & 0777) | (directory ? 0700 : 0600);
-        chmod(f, hostPerms);
-        try {
-            if (guestPerms != hostPerms) {
-                byte[] raw = new byte[] {
-                    (byte) (guestPerms & 0xff),
-                    (byte) ((guestPerms >> 8) & 0xff),
-                };
-                android.system.Os.setxattr(f.getPath(), "user.idroid.mode", raw, 0);
-            } else {
-                try {
-                    android.system.Os.removexattr(f.getPath(), "user.idroid.mode");
-                } catch (android.system.ErrnoException ignored) {
-                }
+    /** Deletes retired per-service daemon binaries now consolidated into idroid-daemon. */
+    private static void deleteRetiredDaemons(File root, String... names) {
+        for (String name : names) {
+            new File(root, "usr/libexec/" + name).delete();
+        }
+    }
+
+    /** Gives a file the owner, mode and flags iOS sees on another (kernel/darwin.cpp), where recorded. */
+    static void copyGuestAttributes(File from, File to) throws IOException {
+        for (String name : new String[] {"user.idroid.owner", "user.idroid.mode", "user.idroid.flags"}) {
+            try {
+                android.system.Os.setxattr(to.getPath(), name, android.system.Os.getxattr(from.getPath(), name), 0);
+            } catch (android.system.ErrnoException e) {
+                if (e.errno != android.system.OsConstants.ENODATA) throw new IOException(name + " of " + to, e);
             }
-        } catch (android.system.ErrnoException e) {
-            throw new IOException("setxattr user.idroid.mode " + Integer.toOctalString(guestPerms) + " " + f, e);
         }
     }
 
@@ -688,18 +575,6 @@ final class GuestFiles {
         } catch (IOException missing) {
             return false;
         }
-    }
-
-    /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
-    private static void cellular(Context c, File root) {
-        boolean on = CellularLink.optedIn(c);
-        File daemon = new File(root, "usr/libexec/idroid-cellular");
-        // SpringBoard keeps what the daemon published, and would show it again before there is
-        // anything newer, or for good once the daemon is gone.
-        if (on || daemon.exists())
-            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
-        if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
-        else daemon.delete();
     }
 
     /**
@@ -757,44 +632,6 @@ final class GuestFiles {
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary iDroidAudio failed");
         } catch (IOException e) {
             Log.w(TAG, "cannot install tvOS audio driver", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Stages idroid-installd for Apple TV by retargeting the bundled iOS binary to tvOS via
-     * `fwprep tv-binary` (preserving its ad-hoc signature and entitlements).
-     */
-    private static void tvInstaller(Context c, File root) {
-        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-        if (!fwprep.exists()) return;
-        File stage = new File(root.getParentFile(), "idroid-installd.ios");
-        File target = new File(root, "usr/libexec/idroid-installd");
-        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            ZipEntry entry = apk.getEntry("assets/daemons/idroid-installd");
-            if (entry == null) return;
-            byte[] src;
-            try (InputStream in = apk.getInputStream(entry)) {
-                src = readAll(in);
-            }
-            if (!stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src)) {
-                File tmp = new File(stage.getPath() + ".new");
-                try (OutputStream out = new FileOutputStream(tmp)) {
-                    out.write(src);
-                }
-                if (!tmp.renameTo(stage)) throw new IOException("cannot stage " + stage);
-            }
-            // Always run tv-binary so a previously interrupted or failed upgrade is retried;
-            // fwprep's replaceFile leaves an already-current target untouched.
-            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "tv-binary", stage.getPath(), target.getPath()))
-                    .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-tv-installer.log"))
-                    .start();
-            if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary failed (files/tv/fwprep-tv-installer.log)");
-        } catch (IOException e) {
-            Log.w(TAG, "cannot install tvOS idroid-installd", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

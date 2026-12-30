@@ -13,7 +13,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -63,7 +62,7 @@ public final class SetupActivity extends Activity {
     private ProgressBar progress;
     private TextView progressText, progressDetail;
     private String firmwareShape;
-    private boolean shownCleaning, shownStaging;
+    private boolean shownCleaning, shownStaging, shownDeleting;
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
     /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
@@ -175,17 +174,30 @@ public final class SetupActivity extends Activity {
         super.onPause();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (batteryDialog != null) {
+            batteryDialog.dismiss();
+            batteryDialog = null;
+        }
+        super.onDestroy();
+    }
+
     private int ticks;
     private Setup.Phantom shownPhantom;
     private PhantomGuide shownGuide;
+    private boolean shownBattery;
     private boolean phantomCommands;  // the user asked for the way with a computer
+    private Dialogs.Modal batteryDialog;
 
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             if (shownCleaning != DownloadService.cleaning()
                     || (!shownCleaning && DownloadService.running() && step != Step.FIRMWARE)
-                    || (!shownCleaning && step == Step.DEVICE && shownStaging != hasStaging())) {
+                    || (!shownCleaning && step == Step.DEVICE && shownStaging != hasStaging())
+                    // A system's deletion ended: there may be room now.
+                    || (shownDeleting != SettingsActivity.deleting && (step == Step.DEVICE || step == Step.FIRMWARE))) {
                 render();
             } else if (step == Step.FIRMWARE && !shownCleaning) {
                 if (!firmwareShape().equals(firmwareShape)) render();
@@ -194,7 +206,8 @@ public final class SetupActivity extends Activity {
                 // Lifted with ADB, or a step done beside the app (split screen), while the page
                 // is open: it says so without a round trip.
                 Setup.Phantom p = Setup.phantom(SetupActivity.this);
-                if (p != shownPhantom || PhantomGuide.of(p == Setup.Phantom.ON,
+                boolean battery = Setup.batteryUnrestricted(SetupActivity.this);
+                if (p != shownPhantom || battery != shownBattery || PhantomGuide.of(p == Setup.Phantom.ON,
                         Setup.developerOptions(SetupActivity.this), Build.VERSION.SDK_INT) != shownGuide) render();
             }
             main.postDelayed(this, 500);
@@ -212,6 +225,7 @@ public final class SetupActivity extends Activity {
         progress = null;
         // 解包已经占用空间，返回向导时直接显示进度，不再要求第二份安装空间。
         shownCleaning = DownloadService.cleaning();
+        shownDeleting = SettingsActivity.deleting;
         if (DownloadService.running() && !shownCleaning) step = Step.FIRMWARE;
         // No firmware is fetched for a device iOS would not start on: a guide opened at the
         // firmware's step (Settings, after a system is deleted) has the GPU answer first,
@@ -255,7 +269,8 @@ public final class SetupActivity extends Activity {
         title.setText(words(getText(R.string.welcome_title)));
         // One line of what this is, the choice, then the small print: the page is the
         // choice's, and fits a phone's screen without scrolling.
-        text(body, getText(R.string.welcome_body), 16, WHITE);
+        text(body, getText(Device.current(this) == Device.VISION
+                ? R.string.vision_intro : R.string.welcome_body), 16, WHITE);
         next.setText(R.string.welcome_start);
         // Which device: the one the app is now is marked, and another is a tap away. The
         // words around, the checks and the firmware that follow are the chosen one's.
@@ -369,7 +384,8 @@ public final class SetupActivity extends Activity {
                     Setup.kernelMinVersion(cpu.pauth));
         item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
-        memory();
+        boolean memory = memory();
+        ok &= memory;
 
         // Enough for a download, or only for an IPSW already on the phone (amber), or neither.
         boolean storage = Setup.storageOk(this), storageLocal = Setup.storageOkLocal(this);
@@ -383,46 +399,45 @@ public final class SetupActivity extends Activity {
         offerCleanup();
 
         if (!ok) {
-            boolean onlySpace = missing == null && kernel;
+            boolean onlySpace = missing == null && kernel && memory;
             if (onlySpace) button(body, getString(R.string.retry), v -> render());
             else text(body, getString(R.string.device_unsupported), 16, RED);
-            // A download given up on may be what takes the room: it can go from here, as the
-            // firmware's step, which this one keeps the user from, would let it.
-            if (onlySpace && !DownloadService.running() && !Kernel.hasFirmware(this)
-                    && FirmwareDownload.have(this) > 0)
-                button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
+            // A download given up on may be what takes the room, or was left over from a build
+            // before a hardware check stopped setup: it can go from here, as the firmware's step,
+            // which this one keeps the user from, would let it.
+            offerCancelDownload();
         }
         next.setEnabled(ok);
     }
 
-    /** The device's memory as sold: what Android reports, rounded up to the nearest size sold. */
-    private int soldMemory() {
-        long total = Setup.totalMemory(this);
-        for (int gb : new int[] {2, 3, 4, 6, 8, 10, 12, 16, 18, 20, 24})
-            if (total <= ((long) gb << 30)) return gb;
-        return 32;
-    }
-
     /** Whether memory is at what the guide recommends: 8 GB (6 GB is supported on the iPhone). */
-    private boolean memoryOk() {
-        int sold = soldMemory();
-        return sold >= 8 || (sold == 6 && Device.current(this) == Device.PHONE);
+    private boolean memoryOk(int sold) {
+        return sold == 0 || sold >= 8 || (sold == 6 && Device.current(this) == Device.PHONE);
     }
 
     /** The device step's memory line. */
-    private String memoryText() {
-        int sold = soldMemory();
+    private String memoryText(long total, int sold, boolean supported) {
+        if (sold == 0) return Setup.bytes(total);
         String size = sold + " GB";
-        boolean phone = Device.current(this) == Device.PHONE;
+        if (!supported) return getString(R.string.device_memory_bad, size);
         if (sold >= 8) return size;
-        if (phone && sold == 6) return getString(R.string.device_memory_supported, size);
-        return getString(phone && sold == 4 ? R.string.device_memory_experimental : R.string.device_memory_low, size);
+        if (Device.current(this) == Device.PHONE && sold == 6)
+            return getString(R.string.device_memory_supported, size);
+        return getString(R.string.device_memory_low, size);
     }
 
-    /** Memory is advisory. Android reports less than the capacity sold, so use the same
-     * rounded size for the check and its label. Only the iPhone has been tested at 6 GB. */
-    private void memory() {
-        item(R.string.device_memory, memoryText(), memoryOk() ? GREEN : AMBER);
+    /**
+     * Android reports less than the capacity sold, so use the same rounded size for the check
+     * and its label. Devices with less than 6 GB cannot run iOS and stop setup (red); 6 GB is
+     * supported on the iPhone (green) and advisory on the other systems (amber).
+     */
+    private boolean memory() {
+        long total = Setup.totalMemory(this);
+        int sold = DeviceTier.soldMemoryGb(total);
+        boolean supported = DeviceTier.memorySupported(total);
+        item(R.string.device_memory, memoryText(total, sold, supported),
+                !supported ? RED : memoryOk(sold) ? GREEN : AMBER);
+        return supported;
     }
 
     private java.util.List<Step> steps() {
@@ -443,7 +458,7 @@ public final class SetupActivity extends Activity {
      * the firmware's step, which this one keeps the user from, would let it.
      */
     private void offerCancelDownload() {
-        if (!DownloadService.running() && !Kernel.hasFirmware(this) && FirmwareDownload.have(this) > 0)
+        if (!DownloadService.running() && !Kernel.hasFirmware(this) && FirmwareDownload.hasDownload(this))
             button(body, getString(R.string.firmware_cancel), v -> cancelDownload());
     }
 
@@ -466,6 +481,10 @@ public final class SetupActivity extends Activity {
      * that reads as the next thing to press.
      */
     private void offerCpu() {
+        if (Device.current(this) == Device.VISION) {
+            text(body, getString(R.string.vision_gpu_required), 15, WHITE);
+            return;
+        }
         TextView link = text(body, getString(R.string.gpu_cpu_anyway), 13, GREY);
         link.setPaintFlags(link.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
         link.setAlpha(0.7f);
@@ -478,6 +497,7 @@ public final class SetupActivity extends Activity {
      * the CPU without asking, and the system that worked yesterday is refused today.
      */
     private void sayWhatChanged() {
+        if (Device.current(this) == Device.VISION) return;
         if (Kernel.hasFirmware(this)) text(body, words(getText(R.string.gpu_required_before)), 15, WHITE);
     }
 
@@ -695,16 +715,17 @@ public final class SetupActivity extends Activity {
         }
 
         boolean battery = Setup.batteryUnrestricted(this);
-        item(R.string.battery_item, getString(battery ? R.string.battery_off : R.string.battery_on), battery ? GREEN : AMBER);
-        if (!battery)
-            button(body, getString(R.string.battery_allow), v -> {
-                try {
-                    startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:" + getPackageName())));
-                } catch (RuntimeException e) {
-                    open(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-                }
-            });
+        shownBattery = battery;
+        if (battery && batteryDialog != null) {
+            batteryDialog.dismiss();
+            batteryDialog = null;
+        }
+        item(R.string.battery_item, words(getString(battery ? R.string.battery_off : R.string.battery_on)).toString(),
+                battery ? GREEN : AMBER);
+        if (!battery) {
+            Button allow = button(body, getString(R.string.battery_allow), v -> Setup.requestBatteryUnrestricted(this));
+            if (p != Setup.Phantom.ON) primary(allow);
+        }
         String vendor = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
         for (String m : new String[] {"xiaomi", "redmi", "huawei", "honor", "oppo", "vivo", "realme", "oneplus", "meizu"})
             if (vendor.contains(m)) {
@@ -712,6 +733,30 @@ public final class SetupActivity extends Activity {
                 break;
             }
         next.setEnabled(p != Setup.Phantom.ON);
+        if (p != Setup.Phantom.ON && BatteryPrompt.confirmSetupSkip(battery)) {
+            next.setOnClickListener(v -> confirmBatterySkip());
+        }
+    }
+
+    private void confirmBatterySkip() {
+        if (isFinishing() || isDestroyed()) return;
+        if (!BatteryPrompt.confirmSetupSkip(Setup.batteryUnrestricted(this))) {
+            advanceStep();
+            return;
+        }
+        if (batteryDialog != null) batteryDialog.dismiss();
+        batteryDialog = Dialogs.builder(this)
+                .setTitle(R.string.battery_warn_title)
+                .setMessage(words(getString(R.string.battery_warn_body)))
+                .setNegativeButton(R.string.battery_skip_confirm, (d, w) -> advanceStep())
+                .setPositiveButton(R.string.battery_allow, (d, w) -> Setup.requestBatteryUnrestricted(this))
+                .show();
+    }
+
+    private void advanceStep() {
+        java.util.List<Step> now = steps();
+        int at = now.indexOf(step);
+        if (at >= 0 && at + 1 < now.size()) go(now.get(at + 1));
     }
 
     /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
@@ -720,7 +765,7 @@ public final class SetupActivity extends Activity {
         return Kernel.hasFirmware(this) + "/" + FirmwareDownload.downloaded(this) + "/" + DownloadService.running()
                 + "/" + (s.phase == FirmwareDownload.Phase.FAILED) + "/" + DownloadService.installing()
                 + "/" + FirmwareInstall.status.phase + "/" + DownloadService.localRunning()
-                + "/" + (FirmwareDownload.have(this) == 0) + "/" + hasStaging();
+                + "/" + FirmwareDownload.hasDownload(this) + "/" + hasStaging();
     }
 
     private boolean hasStaging() {
@@ -826,7 +871,7 @@ public final class SetupActivity extends Activity {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
             return;
         }
-        boolean started = FirmwareDownload.have(this) > 0;
+        boolean started = FirmwareDownload.hasDownload(this);
         if (!Setup.storageOk(this)) {
             text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
                     Setup.bytes(Setup.storageNeeded(this))), 15, RED);
@@ -852,9 +897,11 @@ public final class SetupActivity extends Activity {
      * so, and the download starts from nothing next time. Not while it runs: pause it first.
      */
     private void cancelDownload() {
+        long have = FirmwareDownload.have(this);
         Dialogs.danger(Dialogs.builder(this)
                 .setTitle(getString(R.string.firmware_cancel))
-                .setMessage(getString(R.string.firmware_cancel_detail, Setup.bytes(FirmwareDownload.have(this))))
+                .setMessage(have > 0 ? getString(R.string.firmware_cancel_detail, Setup.bytes(have))
+                        : getString(R.string.firmware_delete))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.firmware_cancel_confirm, (dialog, which) -> {
                     if (!DownloadService.running()) FirmwareDownload.delete(this);
@@ -916,7 +963,8 @@ public final class SetupActivity extends Activity {
     private void firstBoot() {
         title.setText(words(getText(R.string.first_boot_title)));
         boolean mac = Device.current(this) == Device.MAC;
-        text(body, getText(mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
+        text(body, getText(Device.current(this) == Device.VISION ? R.string.vision_intro
+                : mac ? R.string.first_boot_body_mac : R.string.first_boot_body), 16, WHITE);
         boolean firmware = Kernel.hasFirmware(this);
         if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
         next.setText(words(getText(R.string.first_boot_start)));

@@ -298,6 +298,18 @@ var homeViewFills = map[string][]byte{
 	"board-id":          u32(0x02),
 }
 
+// N301AP, board/chip from the 24N124 restore manifest. As with the other
+// profiles ensureDeviceIdentity supplies the installation's own serials.
+var visionFills = map[string][]byte{
+	"serial-number":           []byte("F2LXJ0NNN301\x00"),
+	"mlb-serial-number":       []byte("C07N30100000000AB\x00"),
+	"region-info":             []byte("LL/A\x00"),
+	"model-number":            []byte("MQL83\x00"),
+	"regulatory-model-number": []byte("A2117\x00"),
+	"chip-id":                 u32(0x8112),
+	"board-id":                u32(0x42),
+}
+
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -450,6 +462,19 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	if tv {
 		deviceFills, deviceAdded = tvFills, doubleScaleAdded()
 	}
+	vision := cstr(m) == visionDevice
+	if vision {
+		// This tree may omit the board fields altogether. Override only
+		// the virtual display scale and the N301 hardware identifiers.
+		deviceFills = visionFills
+		deviceAdded = map[string][]kv{
+			"chosen": {
+				{"display-scale", vData(u32(2))},
+				{"board-id", vData(visionFills["board-id"])},
+				{"chip-id", vData(visionFills["chip-id"])},
+			},
+		}
+	}
 	if devID != nil {
 		deviceFills = applyIdentityFills(deviceFills, devID)
 	}
@@ -534,7 +559,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		physical.children[0].chain = cat(media, "AppleAPFSMedia")
 	}
 	blkDev := &regNode{name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
-		chain: []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
 		planes: 1, id: id.take(), children: []*regNode{physical}}
 	services = append(services, blkDev)
 
@@ -545,17 +570,54 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
 	if tv {
-		// A permanent keyboard for the remote's arrows, Return and Escape.
-		// Built-In keeps ikernel from treating it as a hotplug slot.
-		services = append(services, hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
-			vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}))
+		// A permanent keyboard for the remote's arrows, Return and Escape, plus a
+		// Siri Remote 2nd/3rd-gen pair (indirect digitizer touchpad 0x0D/0x05 and
+		// consumer control buttons 0x0C/0x01, both VID 0x004C / PID 0x0314 with a
+		// shared PhysicalDeviceUniqueID). Both services are required so tvOS's Focus
+		// Engine drives native 3D parallax/momentum AND GameController's
+		// _GCAppleTVRemoteControllerManager coalesces the pair (deviceType=5, >=2
+		// services) and publishes a GCMicroGamepad (GCDirectionalGamepad) for apps
+		// such as YouTube TV that read remote swipes via GCController.microGamepad.
+		// Built-In keeps ikernel from treating keyboard as a hotplug slot.
+		services = append(services,
+			hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
+				vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}),
+			hidService(id, "touchpad", "Siri Remote", 0x0D, 0x05, vDict{
+				{"Built-In", vBool(false)},
+				{"DisplayIntegrated", vBool(false)},
+				{"Transport", vStr("BluetoothLowEnergy")},
+				{"VendorID", vNum(0x004C)},
+				{"ProductID", vNum(0x0314)},
+				{"PhysicalDeviceUniqueID", vStr("IDROID-SIRI-REMOTE-001")},
+				{"Sensor Surface Width", vNum(3300)},
+				{"Sensor Surface Height", vNum(3300)},
+				{"SurfaceDimensions", vDict{{"Width", vNum(3300)}, {"Height", vNum(3300)}}},
+			}),
+			hidService(id, "buttons", "Siri Remote", 0x0C, 0x01, vDict{
+				{"Built-In", vBool(false)},
+				{"Transport", vStr("BluetoothLowEnergy")},
+				{"VendorID", vNum(0x004C)},
+				{"ProductID", vNum(0x0314)},
+				{"PhysicalDeviceUniqueID", vStr("IDROID-SIRI-REMOTE-001")},
+			}))
 	} else {
-		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+		services = append(services,
+			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}),
+			hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	}
-	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The watch panel feeds the raw accelerometer without locationd.
 	if watch {
 		services = append(services, accelerometerService(id))
+	} else if vision {
+		// The digitizer supplies simulated gaze and pinch. An always-on
+		// keyboard confines RealityKeyboard to its text preview. Let the
+		// host's real keyboards come and go through the normal HID slots.
+		services = append(services,
+			keyboardService(id),
+			hidService(id, "pointer", "Magic Trackpad", 0x01, 0x02, vDict{
+				{"Built-In", vBool(false)}, {"Transport", vStr("Bluetooth")},
+				{"VendorID", vNum(0x004c)}, {"ProductID", vNum(0x0265)},
+			}))
 	} else if !tv && !homeView {
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
@@ -609,8 +671,14 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		drop(tree, "dispext0")
 	}
 	disp0 := find(tree, "disp0")
-	if disp0 == nil && tv {
+	if disp0 == nil && (tv || vision) {
 		if armIO := find(tree, "arm-io"); armIO != nil {
+			// N301AP has DCP nodes instead of disp0. Keep those nodes and
+			// attach one virtual display to the existing framebuffer client.
+			compatible := "disp0,t8110"
+			if vision {
+				compatible = "disp0,t8112"
+			}
 			disp0 = &regNode{
 				name:   "disp0",
 				class:  "IOService",
@@ -620,10 +688,14 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 				props: vDict{
 					{"name", vData([]byte("disp0\x00"))},
 					{"device_type", vData([]byte("display-subsystem\x00"))},
-					{"compatible", vData([]byte("disp0,t8110\x00"))},
+					{"compatible", vData([]byte(compatible + "\x00"))},
 					{"primary", vData(u32(0))},
 					{"dot-pitch-float", vData(u32(0x43100000))}, // 144.0f
 				},
+			}
+			if vision {
+				disp0.planes = 3
+				disp0.props.set("dot-pitch-float", vData(u32(0x43840000))) // 264.0f
 			}
 			armIO.children = append(armIO.children, disp0)
 		}
@@ -638,12 +710,25 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 			tvDisplay(fb, panels[cstr(m)])
 		}
 		disp0.children = append(disp0.children, fb)
+		if vision {
+			// CoreBrightness waits up to 180 s for this IOServiceMatched
+			// notification on backboardd's main thread (24N124). Publish
+			// the virtual display endpoint at boot. The host owns the
+			// physical backlight, so no DCP hardware methods are offered.
+			disp0.children = append(disp0.children, &regNode{
+				name: "disp0-service", class: "AFKEndpointInterface",
+				chain:  append([]string{"AFKEndpointInterface"}, base...),
+				planes: 1, id: id.take(),
+				props: vDict{{"IOClass", vStr("AFKEndpointInterface")}, {"role", vStr("bora-dcps")}},
+			})
+		}
 	}
 	if node := find(tree, "backlight"); node != nil {
 		clampBacklightEDRHeadroom(&node.props)
 		// On the OLED phone the same interface is a virtual control, not a claim
 		// about the physical panel. Without it CoreBrightness ignores slider changes.
-		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") {
+		// Only where the tree's backlight node has its marketing table (backlightTable).
+		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") && backlightTable(dt) {
 			node.children = append(node.children, backlightService(node, id))
 		}
 	}
@@ -761,6 +846,24 @@ func clampBacklightEDRHeadroom(props *vDict) {
 			props.set(key, vData(u32(oneFixed)))
 		}
 	}
+}
+
+// backlightTable says whether the tree's backlight node has backlight-marketing-table, the
+// nits of each slider step, which CoreBrightness reads for a display with a backlight driver
+// (-[CBBacklightNode copyMarketingTable]) unless BrightnessControl's capabilities have one.
+// On a phone whose panels' brightness is under core-brightness instead, the backlight node
+// has no marketing table and BrightnessControl's NitsToUserBrightnessTable is a list of
+// curves, not of nits: CoreBrightness takes each item for a number
+// (DisplayCreateWithCapabilitiesAndID) and backboardd crashes at startup on
+// "-[__NSFrozenArrayM floatValue]: unrecognized selector".
+func backlightTable(dt *dtNode) bool {
+	for _, c := range dt.children {
+		if n, _ := c.prop("name"); cstr(n) == "backlight" {
+			_, ok := c.prop("backlight-marketing-table")
+			return ok
+		}
+	}
+	return false
 }
 
 // The backlight's driver, which an LCD has (AppleARMBacklight), the child of the tree's
@@ -1065,7 +1168,7 @@ const registryVersion = "21\n"
 const watchRegistryVersion = "3.9\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-13\n"
+const macRegistryVersion = "mac-14\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "pad-12\n"
@@ -1081,7 +1184,9 @@ func stampFor(dt *dtNode) string {
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {
-		return "tv-2\n"
+		return "tv-3\n"
+	} else if cstr(m) == visionDevice {
+		return "vision-4\n"
 	}
 	return registryVersion
 }
